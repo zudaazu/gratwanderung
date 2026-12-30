@@ -1,0 +1,17 @@
+# build output
+/gratwanderung
+/gratwanderung-gpu
+/gratwanderung-tune
+/build/
+/dist/
+*.o
+*.d
+
+# run data
+/logs/
+*.log
+
+# Python and tool caches
+__pycache__/
+*.pyc
+.ruff_cache/

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/zudaazu/gratwanderung/security/advisories/new
+    about: Report a vulnerability privately (see SECURITY.md), not in a public issue.
+  - name: Troubleshooting
+    url: https://github.com/zudaazu/gratwanderung/blob/main/docs/TROUBLESHOOTING.md
+    about: Known problems and what to do about them.
+  - name: Testing on your hardware
+    url: https://github.com/zudaazu/gratwanderung/blob/main/docs/TESTING.md
+    about: Which commands to run on hardware nobody has confirmed yet, and what to send.

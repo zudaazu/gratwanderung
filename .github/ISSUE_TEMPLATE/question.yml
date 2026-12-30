@@ -1,0 +1,12 @@
+name: Question or idea
+description: Something is unclear, or you have a proposal.
+labels: [question]
+body:
+  - type: textarea
+    id: text
+    attributes:
+      label: Your question or idea
+      description: >-
+        For an idea, say what you want to do and what is in the way today. If you want to build it yourself, say that too.
+    validations:
+      required: true

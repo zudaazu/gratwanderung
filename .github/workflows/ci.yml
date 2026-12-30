@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Dario Romaniello
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only: no job here writes to the repository. A newer push replaces a running check of the same branch.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Every action is pinned by its commit (the comment names the release); Dependabot (.github/dependabot.yml)
+# proposes updates.
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04      # GCC 13 and clang 18 know -march=znver4; libeigen3-dev is Eigen 3.4
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0       # the version comes from git describe
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang make pkg-config libeigen3-dev libegl-dev libgles-dev shellcheck python3 qemu-user
+          pipx install ruff
+      - name: Does the engine run on this runner?
+        run: |
+          if grep -q avx512bw /proc/cpuinfo; then
+            echo "This runner has AVX-512: with the extensions of Zen 4 the unit tests, the display tests and the selftest run."
+          else
+            echo "::notice::This runner has no AVX-512. The C++ unit tests, the display tests and the selftest are SKIPPED here; only the build, the linters and the tuner's Python tests run. The real gate is 'make check' on a Zen 4 or Zen 5 machine."
+          fi
+      - name: The tools the tests skip without
+        # The unit file test (tests/test_distributions.py) and the CPU check under emulation (tests/test_entry.py)
+        # skip quietly when their tool is missing; here they must run.
+        run: |
+          systemd-analyze --version
+          command -v systemd-inhibit
+          qemu-x86_64 --version
+          echo "Eigen $(pkg-config --modversion eigen3)"
+          pkg-config --modversion eigen3 | grep '^3\.4\.'
+      - name: Lint (g++ and clang++ with -Werror, ruff, shellcheck)
+        run: make lint
+      - name: Build (Eigen 3.4)
+        run: make -j"$(nproc)"
+      - name: Static build
+        run: make STATIC=1 BUILD=build/static -j"$(nproc)" gratwanderung
+      - name: Tests
+        run: make check
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make pkg-config libeigen3-dev
+      - name: Unit tests with AddressSanitizer and UndefinedBehaviorSanitizer
+        # -fno-sanitize-recover: undefined behaviour ends the test. Without it the sanitizer prints a line and the job passes.
+        run: >-
+          make check-unit BUILD=build/asan
+          CXXFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+
+  python:
+    # The tuner supports Python 3.10 and newer: the oldest and the newest stable release.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.x']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          # '3.x' takes the newest release, not the newest one the runner image happens to carry
+          check-latest: ${{ matrix.python == '3.x' }}
+      - name: Python tests
+        run: |
+          python3 --version
+          make check-python
+
+  python-3-9:
+    # An older Python must get the tuner's message, not a traceback from syntax it does not know.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the tuner
+        run: make gratwanderung-tune
+      - name: The tuner on Python 3.9
+        run: CONTAINER=docker tools/distro-smoke.sh . docker.io/library/python:3.9-slim
+
+  reuse:
+    # Licence and copyright information on every file (the headers and REUSE.toml).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: reuse lint
+        run: |
+          pipx install reuse
+          reuse lint
+
+  release-build:
+    # The release build itself (tools/release-build.sh: GCC 16 and Eigen 5 in the pinned Arch container, the
+    # iGPU load in Ubuntu 22.04), so a broken release build shows up before a tag, not after. Then the checks of
+    # the release workflow, and the archive on other distributions.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+      - name: Build in containers (GCC 16, Eigen 5)
+        # docker, not podman: both are on the runner, docker is the one GitHub maintains there. The sources of
+        # glibc and Eigen are fetched only by the release workflow, to spare their servers.
+        run: CONTAINER=docker tools/release-build.sh engine gpu
+      - name: Build information
+        run: cat dist/BUILD-INFO.txt
+      - name: Static, and a message instead of SIGILL on an old CPU
+        run: tools/release-check.sh ./gratwanderung
+      - name: Pack
+        run: make dist
+      - name: On other distributions
+        run: CONTAINER=docker tools/distro-smoke.sh dist/gratwanderung-*-x86_64-linux.tar.gz

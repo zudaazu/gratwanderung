@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Dario Romaniello
+# Proposes updates of the actions in .github/workflows. They are pinned by commit with the version in a
+# comment; Dependabot updates both. The container images in tools/*.sh are not covered: update those by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+    commit-message:
+      prefix: ci

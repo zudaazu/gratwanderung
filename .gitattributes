@@ -1,0 +1,2 @@
+# the version of a source archive made by `git archive` (GitHub's archives too): see the Makefile
+.version export-subst

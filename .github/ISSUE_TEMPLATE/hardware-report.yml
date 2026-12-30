@@ -1,0 +1,30 @@
+name: Hardware report
+description: What happened on your hardware, whether it worked or not (see docs/TESTING.md).
+title: "Hardware report: Ryzen ..."
+labels: [hardware-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing. **One command is enough:** `sudo gratwanderung-tune report --new-cpu`. It writes no value, and takes about 10 seconds per core. Put your CPU in the title, drop the file below, and you are done.
+        If you want to do more, [docs/TESTING.md](https://github.com/zudaazu/gratwanderung/blob/main/docs/TESTING.md) lists the steps, from harmless to risky, and what each one proves. On a Ryzen 7000, `rank` helps most after that.
+  - type: textarea
+    id: report
+    attributes:
+      label: The report file
+      description: >-
+        Read the file first, then drop it here. It has the CPU, the board, the BIOS version, the distribution, the results and the logs.
+        Home folders, the host name, UUIDs and addresses are replaced. If the command does not run, paste what it says instead.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Anything unexpected, or other steps you ran (optional)
+      description: >-
+        For other steps of TESTING.md: their numbers, how each one ended (the exit code, the last lines), and the outputs it asks for.
+  - type: textarea
+    id: bios
+    attributes:
+      label: What you changed in the BIOS (optional)
+      description: PBO, Curve Optimizer, Curve Shaper, boost override, memory profile and voltages.

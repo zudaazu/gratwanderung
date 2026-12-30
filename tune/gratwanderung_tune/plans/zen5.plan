@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Dario Romaniello
+#
+# The search plan for a Ryzen 9000 (Zen 5): the tests of `gratwanderung-tune co start`, one line each, in the order they run.
+# A plan of your own:  gratwanderung-tune plan > my.plan
+#                      change a value, move a line, or take one out with a # in front
+#                      gratwanderung-tune plan my.plan                    checks it and says how long it takes
+#                      sudo gratwanderung-tune co start --plan my.plan
+# What each word means: docs/SEARCHES.md, "Search plans".
+
+# One core at a time. The minutes are for each load.
+short       minutes=2   loads=storm,storm-full                  # finds the limit of each core; always the first test
+long        minutes=30  loads=storm,storm-full  hot-storms=4    # confirms the limit; right after short, or left out
+end         minutes=20  loads=storm,storm-full  hot-storms=8    # each core at its result, the others at theirs; always there
+
+# All cores at their results. These can be left out, moved, or be there more than once.
+join        minutes-per-core=10  mixes=fft,all                  # one core busy, the others switch on and off together
+jump        minutes-per-core=10  mixes=all                      # a small storm that jumps from core to core
+#transition minutes-per-core=10  mixes=all                      # changes between idle, light and heavy work (not measured yet)
+together    minutes=75  load=full-bigmul  seconds=10            # one load again and again, each time from idle
+
+final       rounds=3  hours=1                                   # every kind of work in turn, then the default test; always the last
+
+# No test of its own: after a freeze that names no core, each core has its turn at its result, the others some steps above theirs.
+freeze      minutes=15  others-lift=1
