@@ -11,9 +11,9 @@ The first public release.
   storm that jumps between the cores, a long test with one load, many times from idle, then every kind of work. After a freeze
   the log names the core that stopped first, if the others went on for a moment. If not, the cores are tested one by one. Long
   tests and the end test begin with storms on a heated CPU, which count only when they ran hot. One flipped bit in a memory word
-  is charged to no core. An end test moves a core up as often as it fails, at the most to +10: no number of failures stops the
-  search there. Once the default test at the end of an end test has failed a core, it runs first in that core's end tests, and
-  for as long as a load.
+  is charged to no core. No number of failures stops a search: a core moves up as often as a test fails on it, from 0 on above
+  it, and only a failure at +10 ends the search. Once the default test at the end of an end test has failed a core, it runs
+  first in that core's end tests, and for as long as a load.
 - Search plans: the tests of a CO search are in a text file, one line each, in the order they run. `gratwanderung-tune plan` shows
   the built-in one for your CPU and checks your own, and `co start --plan FILE` uses it.
 - `curve start` (Ryzen 9000, experimental): the Curve Shaper on top of the CO result, one value per frequency band, each tested

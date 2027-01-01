@@ -291,7 +291,7 @@ class App:
                  "them there for that.")
         if any(v > 0 for v in values):
             self.out("A positive value raises that core's voltage. The CO searches give one only to a core that fails "
-                     "at 0 (unstable at stock settings), and never more than +" + str(smu.CO_MAX) + ".")
+                     "at 0, the BIOS baseline, and never more than +" + str(smu.CO_MAX) + ".")
         return 0
 
     def cmd_curve(self, a):

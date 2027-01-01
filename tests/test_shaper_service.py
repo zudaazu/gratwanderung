@@ -1494,7 +1494,7 @@ class Curve(unittest.TestCase):
         hold. `curve start` refuses before it loads anything, and the hand-over after the search stops."""
         m = Machine()
         m.co_done(base=BASE[:2] + [2] + BASE[3:])
-        with self.assertRaisesRegex(TuneError, "core 2 \\+2.*unstable at stock settings.*PBO"):
+        with self.assertRaisesRegex(TuneError, "core 2 \\+2.*fails at CO 0, the BIOS baseline.*PBO"):
             self.start(m)
         self.assertIsNone(m.shaper())
         self.assertFalse(any("held" in line for line in m.lines))          # the window probe did not run

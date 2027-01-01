@@ -274,34 +274,127 @@ class Records(unittest.TestCase):
         self.assertEqual([c.get("backoff", 0) for c in st["cores"]], [0, 0, 0, 0, 1, 0])
         co.final_failed(st, None)
         self.assertEqual([c.get("backoff", 0) for c in st["cores"]], [1, 1, 1, 1, 2, 1])
-        for _ in range(co.FINAL_MAX_TRIES - 2):
+        for _ in range(20):
             co.final_failed(st, 0)
-        self.assertEqual(st["phase"], "aborted")
+        self.assertEqual((st["phase"], st.get("note"), st["cores"][0]["backoff"]), ("search", None, 21))
+        for _ in range(12):                                                    # nor does any number of freezes stop it
+            co.final_failed(st, None)
+        self.assertEqual((st["phase"], st.get("note")), ("search", None))
+        self.assertEqual([c["backoff"] for c in st["cores"]], [33, 13, 13, 13, 14, 13])
 
-    def test_the_tests_of_all_cores_count_for_each_core(self):
-        """They find one core after the other, so their failures are counted as those of the end test: many cores that need a step
-        do not stop the search, one that fails again and again does. A failure that moves no core counts as before."""
+    def test_no_number_of_failures_stops_a_test_of_all_cores(self):
+        """A core moves up as often as a test of all cores fails on it, in each of them and in the final check: no number of
+        failures stops the search (it stopped at 8 of one core in one test). From 0 its search goes on above it, at the most to
+        +10, and only a failure there ends the search."""
+        for t in (*co.all_core_tests(new()), None):
+            st = new()
+            st["cores"] = [self.finished(v) for v in FIELD]
+            st["phase"] = "final"
+            c, name = st["cores"][4], plan.title(t) if t else "final check"
+            for n in range(1, -FIELD[4] + 1):
+                self.assertEqual(co.final_failed(st, 4, t=t), f"{name}: the failure was on core 4; core 4 moves up by 1")
+                self.assertEqual((st["phase"], st.get("note"), c["backoff"]), ("final", None, n))
+            self.assertEqual((co.final_values(st, 0), co.unstable(c)), ([*FIELD[:4], 0, FIELD[5]], False))
+            self.assertEqual({h["kind"] for h in c["history"]}, {t["name"] if t else "final"})
+            text = co.final_failed(st, 4, t=t)                                  # at 0: its search goes on above it
+            self.assertIn(f"{name}: the failure was on core 4, at 0; core 4 failed at 0, at or above the BIOS baseline 0, "
+                          f"beside the other cores at their results.", text)
+            self.assertIn("does not show it unstable at stock settings", text)
+            self.assertIn("Its search goes on above it, up to +10.", text)
+            self.assertNotIn("UNSTABLE", text)
+            self.assertEqual((co.value(c), co.fail_of(c), co.done(c), c["backoff"]), (1, 0, False, 0))
+            self.assertEqual(co.next_test(st), (4, 1, search.CONFIRM))          # a long test alone at each step, as ever
+            for v in range(1, co.POSITIVE_MAX + 1):
+                co.record(c, v, search.CONFIRM, True)
+                self.assertEqual((co.final_values(st, 0)[4], co.halt_beyond(st)), (v, None))
+                self.assertEqual(co.final_failed(st, 4, t=t), f"{name}: the failure was on core 4, at +{v}; its search goes on "
+                                                              f"above it")
+            self.assertEqual((co.beyond(st), st["phase"], st.get("note")), ([4], "final", None))
+            text = co.halt_beyond(st)                                           # a failure at +10 is the one that ends it
+            self.assertEqual((st["phase"], st["note"]), ("aborted", "core 4 failed even at CO +10 with all cores loaded, beyond "
+                                                                    "what a positive value works around"))
+            self.assertIn("STOPPED: core 4 failed even at CO +10. The cause is more likely the BIOS or RAM settings", text)
+            self.assertNotIn("unstable at stock", text)
+            self.assertNotIn("tries", " ".join([*st, *c]))                      # nothing is counted any more
+
+    def test_a_freeze_moves_the_cores_below_0_first(self):
+        """A failure that names no core moves every core up by 1, none above 0. When no core is below 0 any more, the search of
+        every core goes on above its value: that failure too raises a value, so no number of them is needed to end the tests."""
+        st = new()
+        st["cores"] = [self.finished(v) for v in (-2, 0, -1, 0, 0, 0)]
+        st["phase"] = "final"
+        join = co.all_core_tests(st)[0]
+        for want in ([-1, 0, 0, 0, 0, 0], [0] * 6):
+            self.assertEqual(co.final_failed(st, None, t=join), "join test: the failure names no core (a freeze); every core "
+                                                                "moves up by 1")
+            self.assertEqual((co.final_values(st, 0), [co.unstable(c) for c in st["cores"]]), (want, [False] * 6))
+        self.assertEqual([len(c["history"]) for c in st["cores"]], [0] * 6)
+        text = co.final_failed(st, None, why="froze", t=join)
+        self.assertIn("join test: the failure names no core (a freeze), and no core is below 0 any more; the search of every "
+                      "core goes on above its value, up to +10. The cause is more likely the BIOS or RAM settings", text)
+        self.assertEqual([(co.value(c), co.fail_of(c), co.done(c)) for c in st["cores"]], [(1, 0, False)] * 6)
+        self.assertEqual([c["history"][-1] for c in st["cores"]],
+                         [{"value": 0, "ok": False, "kind": "join", "why": "froze", "beside": True}] * 6)
+        self.assertEqual([co.beside_only(c) for c in st["cores"]], [True] * 6)
+        self.assertEqual((st["phase"], st.get("note")), ("final", None))
+        for c in st["cores"]:
+            co.record(c, 1, search.CONFIRM, True)
+        self.assertEqual(co.final_values(st, 3), [1] * 6)                       # no margin on top, and the next freeze: +2
+        co.final_failed(st, None, t=join)
+        self.assertEqual([(co.value(c), co.fail_of(c)) for c in st["cores"]], [(2, 1)] * 6)
+        st = new()                                                              # at 0 by --margin: no core is below 0 either
+        st["cores"] = [self.finished(-2) for _ in range(6)]
+        st["params"]["margin"] = 3
+        self.assertIn("no core is below 0 any more", co.final_failed(st, None, t=join))
+        self.assertEqual([(co.value(c), co.fail_of(c), c.get("backoff", 0)) for c in st["cores"]], [(1, 0, 0)] * 6)
+
+    def test_no_number_of_turns_one_by_one_stops_a_search(self):
+        """A core that an error names in a turn moves up, and the cores that fail in their turns do, as often as it happens."""
         st = new()
         st["cores"] = [self.finished(v) for v in FIELD]
-        join, jump, together = co.all_core_tests(st)
-        for k in range(6):
-            for _ in range(2):
-                self.assertIn(f"jump test: the failure was on core {k}", co.final_failed(st, k, t=jump))
-        self.assertEqual((st["phase"], st.get("final_tries", 0)), ("search", 0))
-        self.assertEqual([c["backoff"] for c in st["cores"]], [2] * 6)
-        self.assertEqual({h["kind"] for c in st["cores"] for h in c["history"]}, {"jump"})
-        for _ in range(co.CORE_MAX_TRIES - 2):
-            self.assertIn("join test: the failure was on core 4", co.final_failed(st, 4, t=join))    # each for itself
-            self.assertIn("long test of all cores: the failure was on core 4", co.final_failed(st, 4, t=together))
-            st["cores"][4]["backoff"] = 0                                                            # so that it can move
-            text = co.final_failed(st, 4, t=jump)
-        self.assertIn("It failed 8 times: stopping", text)
-        self.assertEqual((st["phase"], st["note"]), ("aborted", "core 4 failed the jump test 8 times"))
+        st["phase"] = "final"
+        join = co.all_core_tests(st)[0]
+        for n in range(1, 13):
+            values = co.final_values(st, 0)
+            co.long_test_froze(st, values, "froze", join)
+            self.assertIn("the error names core 4", co.one_named(st, 4, co.one_values(st, 4, values), why="x"))
+            self.assertEqual((st["phase"], st.get("note"), st["cores"][4]["backoff"]), ("final", None, n))
+        for _ in range(12):                                                     # every core fails in its turn
+            co.long_test_froze(st, co.final_values(st, 0), "froze", join)
+            for k in list(st["one_by_one"]["cores"]):
+                text = co.one_done(st, k, False, "froze")
+            self.assertIn("failed in their turn and move up by 1", text)
+            self.assertEqual((st["phase"], st.get("note")), ("final", None))
+        self.assertEqual([c["backoff"] for c in st["cores"]], [12, 12, 12, 12, 24, 12])
+        self.assertNotIn("tries", " ".join([*st, *st["cores"][4]]))
+
+    def test_what_shows_a_core_unstable_at_stock(self):
+        """A failure at 0 with all cores loaded, the others at their results, does not: alone the core passed, and cores at 0
+        ask for more of the shared voltage. A machine check of its own bank does, and a failure alone."""
         st = new()
-        st["cores"] = [self.finished(v) for v in FIELD]
-        for t, name in ((jump, "jump test"), (join, "join test"), (together, "long test of all cores"), (None, "final check")):
-            self.assertIn(f"{name}: the failure names no core", co.final_failed(st, None, t=t))
-        self.assertEqual(st["final_tries"], 4)
+        st["cores"] = [self.finished(v) for v in (-20, -30, 0, 0, 0, 0)]
+        co.final_failed(st, 2)
+        co.final_failed(st, 3, hard=True)
+        co.final_failed(st, 4)
+        st["cores"][4]["history"].append({"value": 1, "ok": False, "kind": "end", "why": "x"})
+        co.end_failed(st, 4, 1)                                                # then it failed alone at +1 as well
+        self.assertEqual([(co.unstable(c), co.beside_only(c)) for c in st["cores"]],
+                         [(False, False), (False, False), (True, True), (True, False), (True, False), (False, False)])
+        self.assertEqual([c["history"][0].get("beside") for c in st["cores"][2:5]], [True, None, True])
+        line, = co.stock_lines(st)
+        self.assertEqual(line, "WARNING: core 2: failed at 0, the BIOS baseline, with all cores loaded and the others at their "
+                               "results (alone it passed), needs +1; core 3: unstable at stock settings (it failed at 0, "
+                               "the BIOS baseline), needs +1; core 4: unstable at stock settings (it failed at 0, the BIOS "
+                               f"baseline), needs +2. {co.STOCK} --margin is not added to a positive value.")
+        st["cores"][3:5] = [self.finished(0), self.finished(0)]
+        line, = co.stock_lines(st)                                             # no word on the BIOS settings for core 2 alone
+        self.assertTrue(line.endswith(f"needs +1. {co.WORKAROUND} --margin is not added to a positive value."), line)
+        text = "\n".join(co.status_lines(st, "boot"))
+        self.assertIn("ABOVE 0 WITH ALL CORES LOADED", text)
+        self.assertNotIn("UNSTABLE", text)
+        rows = dict(co.watch_sections(st, "boot"))["cores"][1:]
+        self.assertEqual([(r.bad, "over 0" in r.text, "stock!" in r.text) for r in rows],
+                         [(k == 2, k == 2, False) for k in range(6)])
 
     def test_shown_bounds(self):
         """The status counts the failures of the tests at the end, which are in the history and in no search."""
@@ -378,14 +471,14 @@ class Records(unittest.TestCase):
         self.assertEqual(st["phase"], "final")
 
     def test_an_end_test_moves_a_core_up_as_often_as_it_fails(self):
-        """No number of failures stops the search in an end test, as 8 do in a test of all cores: a core's limit alone can lie
-        many steps above the one its search found. The backoff ends at 0, where the end test decides on a positive value. Also
-        for a core of a version that counted them and stopped at 8 (`end_tries`)."""
+        """No number of failures stops the search in an end test: a core's limit alone can lie many steps above the one its
+        search found. The backoff ends at 0, where the search of the core goes on above it. Also for a core of a version that
+        counted them and stopped at 8 (`end_tries`)."""
         st = new()
         st["cores"] = [self.finished(v) for v in FIELD]
         st["phase"] = "final"
         c = st["cores"][4]
-        c["end_tries"] = co.CORE_MAX_TRIES
+        c["end_tries"] = 8
         for n in range(1, -FIELD[4] + 5):
             v = co.final_values(st, 0)[4]
             self.assertEqual(v, min(0, FIELD[4] + n - 1))
@@ -492,13 +585,19 @@ class Records(unittest.TestCase):
         st = new()
         st["cores"] = [self.finished(v) for v in FIELD[:5] + [-1]]
         st["params"]["margin"] = 2                                             # core 5 at 0 in the final check
-        text = co.final_failed(st, 5)                                          # named by the engine: nothing moves
-        self.assertIn("cannot move on that evidence", text)
-        self.assertEqual((co.value(st["cores"][5]), st["cores"][5].get("backoff", 0)), (-1, 0))
         text = co.final_failed(st, 5, hard=True)                               # its own bank: unstable at stock
-        self.assertIn("UNSTABLE AT STOCK", text)
+        self.assertIn("final check: a machine check of core 5's own bank at 0; core 5 failed at 0, at or above the BIOS "
+                      "baseline 0: it is UNSTABLE AT STOCK SETTINGS", text)
         self.assertEqual((co.value(st["cores"][5]), co.done(st["cores"][5])), (1, False))
-        self.assertEqual(st["final_tries"], 2)
+        self.assertNotIn("beside", st["cores"][5]["history"][-1])
+        self.assertFalse(co.beside_only(st["cores"][5]))
+        st["cores"][5] = self.finished(-1)
+        text = co.final_failed(st, 5)                                          # named by the engine: above 0 too, not that
+        self.assertIn("final check: the failure was on core 5, at 0; core 5 failed at 0", text)
+        self.assertNotIn("UNSTABLE", text)
+        self.assertEqual((co.value(st["cores"][5]), co.done(st["cores"][5])), (1, False))
+        self.assertTrue(co.beside_only(st["cores"][5]))
+        self.assertNotIn("final_tries", st)
 
     def test_the_prior_leaves_out_unstable_cores(self):
         st = new()

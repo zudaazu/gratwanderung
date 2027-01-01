@@ -892,11 +892,11 @@ def start(ctx, open_smu, engine, windows, a, launch, watchdog_available, probe_k
     basis = race_basis(ctx, a, machine, sysfs, n)
     band, base, limits = basis.band, basis.state, basis.limits
     positive = [k for k in selected if base and not band and limits[k] > 0]
-    if positive:            # unstable at stock: there is no "past the limit" to test there
+    if positive:            # they failed at 0: there is no "past the limit" to test there
         selected = [k for k in selected if k not in positive]
-        log(f"cores {positive} are left out: their search ended at a positive CO (unstable at stock)")
+        log(f"cores {positive} are left out: their search ended at a positive CO (they failed at 0)")
         if not selected:
-            raise TuneError("every chosen core ended its search at a positive CO (unstable at stock): nothing to rank. Nothing "
+            raise TuneError("every chosen core ended its search at a positive CO (it failed at 0): nothing to rank. Nothing "
                             "was changed.")
     smu = open_smu(log)
     if base is not None:

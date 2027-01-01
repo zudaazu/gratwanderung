@@ -25,10 +25,13 @@ Also:
     any other freeze names none.
   * After a crash and reboot the BIOS values (CO 0) are active again; the service resumes and counts the crash as a failure of
     the step that ran.
-  * Positive values, for one reason only: a core that fails at or above 0, the BIOS baseline, on evidence from the core itself
-    (own_evidence()). It is unstable at stock settings; its range then goes up to +POSITIVE_MAX, one long test per step. Failing
-    there too stops the search. --margin, a freeze, the search's own probes and a kernel line that is no per-core machine check
-    never make a value positive.
+  * Positive values: a core that fails at or above 0, the BIOS baseline. Its range then goes up to +POSITIVE_MAX, one long test
+    per step, and failing there too stops the search. Nothing else does: no number of failures ends a search (end_failed(),
+    final_failed()). Alone, beside cores at 0, it takes evidence from the core itself (own_evidence()), and the core is unstable
+    at stock settings. With all cores loaded the others are at their results, where they ask for less voltage than at 0: a
+    failure there that names the core, or that names none when no core is below 0, moves it above 0 and does not show it
+    unstable at stock (beside_only()). --margin, the search's own probes and a kernel line that is no per-core machine check
+    never make a value positive (not_own_at_stock(), no_evidence_above()).
 """
 
 import bisect
@@ -71,10 +74,6 @@ from .watch import Row, Section
 KIND = "co"
 STAGE = "shaper"                # the series that can follow this one (shaper_policy.KIND; it imports this module)
 
-FINAL_MAX_TRIES = 8
-# Failures of one core in one test of all cores before the search stops (an end test has no such number: end_failed()). Without
-# the long test the first of them raises it from the value of the short tests, by 9 to 13 steps on many CPUs (docs/METHOD.md).
-CORE_MAX_TRIES, CORE_MAX_TRIES_NO_LONG = 8, 25
 # How far the other cores are above their last pass while one core is under test (lifted()). Their freeze would count against
 # the core under test; more room would hide its failures. More of it for a core that passed short tests only: these pass up to
 # 6 steps below the limits that the end shows, long ones at most 3 (measured in one search).
@@ -86,9 +85,10 @@ PRIOR_SIGMA = 6             # spread of the prior from the finished cores
 KNOWN_FAIL_ABOVE = 5        # with --known-fail the prior is centred this far above the known failure
 POSITIVE_MAX = CO_MAX       # the highest value, for a core that failed at 0 only
 POSITIVE_TOP = POSITIVE_MAX + 1     # such a core's range ends here: its search reaches it when +POSITIVE_MAX failed
-STOCK = ("The cause is more likely the BIOS or RAM settings (PBO limits, a memory overclock, VSOC) or the hardware "
-         "than the Curve Optimizer. A positive value raises that core's voltage: it is a workaround, not a tuning "
-         "result.")
+CAUSE = ("The cause is more likely the BIOS or RAM settings (PBO limits, a memory overclock, VSOC) or the hardware "
+         "than the Curve Optimizer.")
+WORKAROUND = "A positive value raises that core's voltage: it is a workaround, not a tuning result."
+STOCK = f"{CAUSE} {WORKAROUND}"
 
 # A test of one core runs each load of the search for its whole length (test_parts()). The end test, and a long test at or
 # above 0, run every load for five sixths of their length and, for a sixth, the default test on the core alone: after the
@@ -144,7 +144,7 @@ def fail_of(c):
 
 def shown_bounds(c):
     """(pass, fail) for the status. The tests at the end move a core by a backoff and leave its search as it is, so the
-    highest failed value of the history counts too (not at 0 or above: it may be no evidence, final_failed())."""
+    highest failed value of the history counts too (not at 0 or above: the core's search has that one, record())."""
     fails = [h["value"] for h in c["history"] if not h["ok"] and h["value"] < 0]
     if fail_of(c) is not None:
         fails.append(fail_of(c))
@@ -273,6 +273,14 @@ def record_blame(c, v=None):
     return record(c, value(c) if v is None else v, "blame", False)
 
 
+def beside_only(c):
+    """True when every failure of this core at or above 0 came with all cores loaded and the others at their results, and none
+    by a machine check of its own bank (final_failed()). Alone it passed its end test at that value or a lower one, and cores
+    at 0 ask for more of the shared voltage than cores at their results: nothing shows it unstable at stock settings."""
+    fails = [h for h in c["history"] if not h["ok"] and h["value"] >= 0]
+    return bool(fails) and all(h.get("beside") for h in fails)
+
+
 def beyond(st):
     return [k for k, c in enumerate(st["cores"]) if value(c) > POSITIVE_MAX]
 
@@ -282,10 +290,12 @@ def halt_beyond(st):
     over = beyond(st)
     if not over:
         return None
+    k = over[0]
+    how, what = ((" with all cores loaded", "") if beside_only(st["cores"][k]) else
+                 (": unstable at stock settings", " It is unstable at stock settings."))
     st["phase"] = "aborted"
-    st["note"] = (f"core {over[0]} failed even at CO +{POSITIVE_MAX}: unstable at stock settings, beyond what a "
-                  f"positive value works around")
-    return (f"STOPPED: core {over[0]} failed even at CO +{POSITIVE_MAX}. It is unstable at stock settings. {STOCK} "
+    st["note"] = f"core {k} failed even at CO +{POSITIVE_MAX}{how}, beyond what a positive value works around"
+    return (f"STOPPED: core {k} failed even at CO +{POSITIVE_MAX}.{what} {STOCK} "
             f"The search writes no more than +{POSITIVE_MAX}: check the BIOS and RAM settings (or the hardware), then "
             f"start a new search.")
 
@@ -294,6 +304,13 @@ def stock_text(k, v):
     """The log line of a core that newly failed at or above 0."""
     return (f"core {k} failed at {signed(v)}, at or above the BIOS baseline 0: it is UNSTABLE AT STOCK SETTINGS. {STOCK} "
             f"Its search goes on above it, up to +{POSITIVE_MAX}.")
+
+
+def beside_text(k, v):
+    """The log line of a core that newly failed at or above 0 with all cores loaded, by no machine check of its own bank."""
+    return (f"core {k} failed at {signed(v)}, at or above the BIOS baseline 0, beside the other cores at their results. Alone it "
+            f"passed, so this does not show it unstable at stock settings: cores at their results ask for less of the "
+            f"shared voltage than cores at 0. {WORKAROUND} Its search goes on above it, up to +{POSITIVE_MAX}.")
 
 
 def other_core(st, k, cpus):
@@ -340,6 +357,17 @@ def not_own_at_stock(st, k, v, r):
         return None
     return (f"core {k} is at {signed(v)}, and the failure is no evidence from core {k} itself (only a machine check of its "
             f"own bank or the engine's own failure on it makes a value positive): {r.why}")
+
+
+def no_evidence_above(values, core, r):
+    """Why a failure with all cores loaded at `values` does not count, or None. It would move a value above 0: the core it names
+    is at or above 0, or it names none and no core is below 0. And it is a kernel line that is no machine check of a core's
+    own bank: a fault of any process, a shared bank (L3, memory controller), an EDAC line. As not_own_at_stock() for a core
+    alone: such a line is repeated."""
+    if r.passed or not r.from_kernel or r.mce_cpus or (values[core] < 0 if core is not None else min(values) < 0):
+        return None
+    who = "no core is below 0" if core is None else f"core {core} is at {signed(values[core])}"
+    return f"{who}, and a kernel line that is no machine check of a core's own bank moves no value above 0: {r.why}"
 
 
 def crash_blame(st, k, boot, slow_poll=False):
@@ -494,18 +522,14 @@ def end_values(st, k, v):
     return values
 
 
-def max_tries(st):
-    return CORE_MAX_TRIES if test_of(st, "long") else CORE_MAX_TRIES_NO_LONG
-
-
 def end_failed(st, k, v):
     """Core k failed its end test at v: it moves up by 1 and is tested alone again, as often as it fails. At or above 0 its
     search goes on above v (record()), at the most to +POSITIVE_MAX: only a failure there ends the search (halt_beyond()).
     Returns the text for the log.
 
-    No number of failures stops a search here, as max_tries() does in a test of all cores. A core's limit alone can lie many
+    No number of failures stops a search, here or in a test of all cores (final_failed()). A core's limit alone can lie many
     steps above the one its search found: 8 and more on one core of a Ryzen 9 9950X, in the default test, which no test before
-    the end test runs on one core. Every failure raises the value, so the tests come to an end by themselves."""
+    the end test runs on one core. Every failure raises a value, so the tests come to an end by themselves."""
     c = st["cores"][k]
     c.pop("end_passed", None)
     if v >= 0:
@@ -524,8 +548,8 @@ def long_tests_due(st, values):
 
 def next_at_end(st):
     """(test, core) that comes next when every core's boundary is found: a test of the plan, with the core for an end test, or
-    ("one", core) for the tests one by one. A core at or above 0 has its end test before any test of all cores: only that one
-    can move it (final_failed())."""
+    ("one", core) for the tests one by one. A core at or above 0 has its end test before any test of all cores: only beside
+    cores at 0 a failure shows it unstable at stock (beside_only())."""
     values = final_values(st, margin_of(st))
     ends, one, due = ends_due(st, margin_of(st)), one_left(st), long_tests_due(st, values)
     at_stock = [k for k in ends if values[k] >= 0]
@@ -673,10 +697,10 @@ def one_done(st, k, ok, why=None):
 def one_named(st, core, values, hard=False, why=None):
     """An error in a turn names a core: it moves up to one above the value it failed at (values: the CO in effect), and all
     cores are tested together again. The turns before say nothing any more: this core was too low in them too."""
-    st.pop("one_by_one", None)
+    rec = st.pop("one_by_one", None)
     c, v = st["cores"][core], values[core]
     if v >= 0:
-        return final_failed(st, core, hard, v, why)
+        return final_failed(st, core, hard, v, why, t=one_test(st, rec) if rec else None)
     c["history"].append({"value": v, "ok": False, "kind": "one", "why": why})
     # at least 1 up: after a crash during the write v can be the value from before it (in_effect), below the core's result
     c["backoff"] = c.get("backoff", 0) + max(1, v + 1 - final_value(c, margin_of(st)))
@@ -685,50 +709,42 @@ def one_named(st, core, values, hard=False, why=None):
 
 
 def final_failed(st, core, hard=False, was=None, why="failed the final all-core check", t=None):
-    """The final check or a test of all cores before it failed. A named core moves up by 1; a freeze names none, so then every
-    core does, never above its top (final_value). A core at its top, named by a machine check of its own bank (hard), failed at or
-    above the BIOS baseline, and its search goes on above it (record()); named otherwise, that is no evidence that it is
-    unstable at stock, and nothing moves. was: the named core's value in effect when it failed, when that was not its final
-    value yet (a crash during the write). t: the test before the final check that it was, or None. These find one core after
-    the other: such a failure counts for the core, so the search does not stop because many cores needed a step."""
+    """The final check or a test of all cores before it failed (t: that test, or None). Every failure moves a core, as often as
+    it happens: no number of failures stops a search here either (end_failed()), since every one raises a value.
+
+    A named core moves up by 1. At or above 0 its search goes on above that value (record()), at the most to +POSITIVE_MAX:
+    only a failure there ends the search (halt_beyond()). hard: a machine check of its own bank named it, which shows it
+    unstable at stock settings there. Any other failure does not (beside_only()). was: the named core's value in effect when
+    it failed, when that was not its final value yet (a crash during the write).
+
+    A freeze names no core: then every core moves up by 1, none above 0 by that (final_value()). When no core is below 0 any
+    more, the search of every core goes on above its value."""
     test, kind = (plan.title(t), t["name"]) if t else ("final check", "final")
-    moved = False
-    if core is not None:
-        c = st["cores"][core]
-        v = final_value(c, margin_of(st))
-        v = v if was is None else min(v, was)
-        if v < 0 or hard:
-            c["history"].append({"value": v, "ok": False, "kind": kind, "why": why})
-        if v < 0:
-            c["backoff"] = c.get("backoff", 0) + 1
-            moved = True
-            text = f"{test}: the failure was on core {core}; core {core} moves up by 1"
-        elif hard:
-            new = record(c, v, "final", False)
-            text = (f"{test}: a machine check of core {core}'s own bank at {signed(v)}; "
-                    + (stock_text(core, v) if new else "its search goes on above it"))
-        else:
-            text = (f"{test}: the failure names core {core}, which is at {signed(v)} already and cannot move on that "
-                    f"evidence (only a machine check of its own bank, or a failure alone, shows a core unstable at "
-                    f"stock); the test is repeated")
-    else:
+    m = margin_of(st)
+    if core is None:
+        if any(v < 0 for v in final_values(st, m)):
+            for c in st["cores"]:
+                c["backoff"] = c.get("backoff", 0) + 1
+            return f"{test}: the failure names no core (a freeze); every core moves up by 1"
         for c in st["cores"]:
-            c["backoff"] = c.get("backoff", 0) + 1
-        text = f"{test}: the failure names no core (a freeze); every core moves up by 1"
-    if moved and (t or not all_core_tests(st)):         # without such a test the final check is the one that finds them
-        c[f"{kind}_tries"] = c.get(f"{kind}_tries", 0) + 1
-        if c[f"{kind}_tries"] >= max_tries(st):
-            st["phase"] = "aborted"
-            st["note"] = f"core {core} failed the {test} {max_tries(st)} times"
-            text += f". It failed {max_tries(st)} times: stopping. Its limit does not hold."
-        return text
-    st["final_tries"] = st.get("final_tries", 0) + 1
-    if st["final_tries"] >= FINAL_MAX_TRIES:
-        st["phase"] = "aborted"
-        st["note"] = f"final all-core check failed {FINAL_MAX_TRIES} times"
-        text += (f". Final check failed {FINAL_MAX_TRIES} times: stopping. The per-core limits do not hold "
-                 f"with all cores together.")
-    return text
+            v = final_value(c, m)
+            c["history"].append({"value": v, "ok": False, "kind": kind, "why": why, "beside": True})
+            record(c, v, "final", False)
+        return (f"{test}: the failure names no core (a freeze), and no core is below 0 any more; the search of every core goes "
+                f"on above its value, up to +{POSITIVE_MAX}. {STOCK}")
+    c = st["cores"][core]
+    v = final_value(c, m)
+    v = v if was is None else min(v, was)
+    c["history"].append({"value": v, "ok": False, "kind": kind, "why": why, **({"beside": True} if v >= 0 and not hard else {})})
+    if v < 0:
+        c["backoff"] = c.get("backoff", 0) + 1
+        return f"{test}: the failure was on core {core}; core {core} moves up by 1"
+    new = record(c, v, "final", False)
+    if hard:
+        return (f"{test}: a machine check of core {core}'s own bank at {signed(v)}; "
+                + (stock_text(core, v) if new else "its search goes on above it"))
+    return (f"{test}: the failure was on core {core}, at {signed(v)}; "
+            + (beside_text(core, v) if new else "its search goes on above it"))
 
 
 def check_options(a):
@@ -746,7 +762,7 @@ def reopened_state(old, cores, params, created):
         st.pop(key, None)
     forget_all_cores(st)
     for c in st["cores"]:
-        for key in [x for x in c if x.endswith("_tries")]:      # `end_tries` too, of a version that counted failed end tests
+        for key in [x for x in c if x.endswith("_tries")]:      # of a version that counted failures, as `final_tries` above
             c.pop(key)
     st.update(created=created, phase="search", crashes=0, not_tested=0, ignored=0, testing=None, params=params,
               reopened=list(cores), reopened_from=old.get("created"),
@@ -826,7 +842,7 @@ class CoSeries(RuntimeSeries):
             check_base(st["result"])
         except TuneError as e:
             st["params"]["chain"] = False
-            st["note"] = "the Curve Shaper stage does not run: a core is unstable at stock settings"
+            st["note"] = "the Curve Shaper stage does not run: a core has a value above 0"
             self.save(st)
             self.log(str(e))
             return False
@@ -875,9 +891,13 @@ class CoSeries(RuntimeSeries):
         if t["kind"] in ("step", "confirm", "end"):
             values = in_effect(t)        # the CO in effect when it crashed
             j = crash_blame(st, t["core"], boot, slow)
+            what = "the end test of" if t["kind"] == "end" else "the test of"
+            known = None if j is None else self.unreached(st, j, values)
+            if known:
+                self.not_charged(st, f"CRASH during {what} core {t['core']} at {t['value']:+d}{hint}: {known}")
+                return
             if j is not None:
                 was = values[j]
-                what = "the end test of" if t["kind"] == "end" else "the test of"
                 self.blame(st, j, was, f"machine crashed (reboot) during {what} core {t['core']} at {t['value']:+d}; "
                                        f"the boot log names core {j}{hint}",
                            f"CRASH during {what} core {t['core']} at {t['value']:+d}, but the boot log names core {j}"
@@ -887,9 +907,14 @@ class CoSeries(RuntimeSeries):
                 return
             if t["value"] >= 0 and not t["written"] and crash_core(st, boot, slow) != (t["core"], True):
                 # only the core's own evidence counts at or above 0 (not_own_at_stock), and its value was not in effect yet
-                self.not_charged(st, f"CRASH while the values of {'the end test of' if t['kind'] == 'end' else 'the test of'} "
-                                     f"core {t['core']} at {signed(t['value'])} were being written{hint}: before its value was "
-                                     f"in effect, so core {t['core']} is not charged at {signed(t['value'])}")
+                self.not_charged(st, f"CRASH while the values of {what} core {t['core']} at {signed(t['value'])} were being "
+                                     f"written{hint}: before its value was in effect, so core {t['core']} is not charged at "
+                                     f"{signed(t['value'])}")
+                return
+            known = self.unreached(st, t["core"], values)
+            if known:       # its own evidence, but from a value below the one under test: that one is not charged either
+                self.not_charged(st, f"CRASH while the values of {what} core {t['core']} at {signed(t['value'])} were being "
+                                     f"written{hint}: {known}")
                 return
         if t["kind"] == "end":
             c = st["cores"][t["core"]]
@@ -914,10 +939,15 @@ class CoSeries(RuntimeSeries):
                      + ("" if t["written"] else " (while they were being written)") + hint)
             core, hard = crash_core(st, boot, slow)
             if core is None:
-                core = logged               # not hard evidence: it never makes a core positive
+                core = logged               # not hard evidence: it does not show a core unstable at stock
             now, why = in_effect(t), "machine crashed (reboot)" + hint
             if core is None and t["kind"] == "one" and not t["written"]:
                 self.not_charged(st, f"before the values were in effect, so core {t['core']} is not charged")
+            elif core is not None and self.unreached(st, core, now):
+                self.not_charged(st, self.unreached(st, core, now))
+            elif core is None and not t["written"] and min(final_values(st, margin_of(st))) >= 0:
+                # every core would go above 0 for values that were not in effect, and one of them may have been lower
+                self.not_charged(st, "no core is below 0, and the values were not in effect yet: no core is charged")
             elif t["kind"] == "one":
                 self.log(one_done(st, t["core"], False, why) if core is None else one_named(st, core, now, hard, why))
             elif core is None and test and t["written"]:
@@ -925,6 +955,15 @@ class CoSeries(RuntimeSeries):
             else:
                 self.log(final_failed(st, core, hard, None if core is None else now[core], why, t=test))
         self.log_beyond(st)
+
+    def unreached(self, st, core, now):
+        """For a crash that names a core above 0 which the write had not reached (now: the CO in effect, in_effect()): the text
+        that says so, else None. The core failed at or above 0 and below its value, where it is known to fail. Nothing can
+        move on that, and no number of failures ends a search, so the crash is charged to no core (not_charged)."""
+        if not 0 <= now[core] < value(st["cores"][core]):
+            return None
+        return (f"core {core} was still at {signed(now[core])}, below its value {signed(value(st['cores'][core]))}, where it is "
+                f"known to fail: no core is charged")
 
     def log_beyond(self, st):
         text = halt_beyond(st)
@@ -1117,7 +1156,8 @@ class CoSeries(RuntimeSeries):
         minutes, name = minutes_of(st, t), plan.title(t)
         self.log(f"{name.upper()} at {fmt(values)}: {plan.what(t)} ({minutes:g} min)")
         r, bad = self.all_cores(st, {"kind": t["name"]}, values, t, minutes, "final")
-        if not self.counted(st, r, name, bad):
+        core, hard = (None, False) if r.passed else self.named(st, r)
+        if not self.counted(st, r, name, bad or no_evidence_above(values, core, r)):
             return
         if r.passed:
             st[f"{t['name']}_passed"] = values
@@ -1125,7 +1165,6 @@ class CoSeries(RuntimeSeries):
             self.log(f"PASS {name} at {fmt(values)}")
             return
         self.log(f"FAIL {name} at {fmt(values)}: {r.why}")
-        core, hard = self.named(st, r)
         self.log(long_test_froze(st, values, r.why, t) if core is None else
                  final_failed(st, core, hard=hard, why=r.why, t=t))
         self.save(st)
@@ -1138,11 +1177,11 @@ class CoSeries(RuntimeSeries):
                  f"+{f['others_lift']}: {fmt(values)}, {f['minutes']:g} min")
         r, bad = self.all_cores(st, {"kind": "one", "core": k, "value": values[k], "test": t["name"]}, values, t, f["minutes"],
                                 f"final-core{k}")
-        if not self.counted(st, r, f"core {k} at {values[k]:+d} {loaded(t)}", bad):
+        core, hard = (None, False) if r.passed else self.named(st, r)
+        if not self.counted(st, r, f"core {k} at {values[k]:+d} {loaded(t)}", bad or no_evidence_above(values, core, r)):
             return
         self.log(f"{'PASS' if r.passed else 'FAIL'} core {k} at {values[k]:+d} {loaded(t)}"
                  + ("" if r.passed else f": {r.why}"))
-        core, hard = (None, False) if r.passed else self.named(st, r)
         self.log(one_done(st, k, r.passed, r.why) if core is None else one_named(st, core, values, hard, r.why))
         self.save(st)
 
@@ -1161,7 +1200,8 @@ class CoSeries(RuntimeSeries):
         r = ld.sweep(self.engine, "final", t["rounds"])
         if r.passed:
             r = self.engine.cpu(t["hours"] * 3600, "final", stop_on_error=True)
-        if not self.counted(st, r, "final check", self.invalid(st, values, watch)):
+        core, hard = (None, False) if r.passed else self.named(st, r)
+        if not self.counted(st, r, "final check", self.invalid(st, values, watch) or no_evidence_above(values, core, r)):
             return
         if r.passed:
             st["phase"] = "done"
@@ -1171,7 +1211,6 @@ class CoSeries(RuntimeSeries):
                      + " Until then the CO is back at the BIOS values: the search sets every core to 0 now.")
             return
         self.log(f"FINAL check failed with {fmt(values)}: {r.why}")
-        core, hard = self.named(st, r)
         self.log(final_failed(st, core, hard=hard, why=r.why))
         self.save(st)
 
@@ -1419,14 +1458,17 @@ def outcome_lines(st, limits=True):
 
 
 def stock_lines(st):
-    """The warning for the cores unstable at stock settings, or nothing."""
-    bad = [k for k, c in enumerate(st["cores"]) if unstable(c)]
+    """The warning for the cores that failed at 0, unstable at stock settings or not shown to be (beside_only()), or nothing."""
+    bad = [(k, c) for k, c in enumerate(st["cores"]) if unstable(c)]
     if not bad:
         return []
-    pos = [(k, value(st["cores"][k])) for k in bad]
-    return ["WARNING: " + "; ".join(f"core {k}: unstable at stock settings (it failed at 0, the BIOS baseline)"
-                                    + (f", needs {signed(min(v, POSITIVE_MAX))}" if v > 0 else "") for k, v in pos)
-            + f". {STOCK} --margin is not added to a positive value."]
+
+    def text(k, c):
+        what = ("failed at 0, the BIOS baseline, with all cores loaded and the others at their results (alone it passed)"
+                if beside_only(c) else "unstable at stock settings (it failed at 0, the BIOS baseline)")
+        return f"core {k}: {what}" + (f", needs {signed(min(value(c), POSITIVE_MAX))}" if value(c) > 0 else "")
+    why = WORKAROUND if all(beside_only(c) for _, c in bad) else STOCK
+    return ["WARNING: " + "; ".join(text(k, c) for k, c in bad) + f". {why} --margin is not added to a positive value."]
 
 
 def now_on_core(st, k, boot_id):
@@ -1557,7 +1599,7 @@ def watch_sections(st, boot_id, now=None):
     table = [f"core  {'cpus':<{width}}  pass  fail  search  tests in their order (X: failed), the highest clock of the last"]
     for k, c in enumerate(st["cores"]):
         top, fail = shown_bounds(c)
-        state = "stock!" if unstable(c) else "done" if done(c) else ""
+        state = ("over 0" if beside_only(c) else "stock!") if unstable(c) else "done" if done(c) else ""
         row = (f"{k:>4}  {','.join(map(str, st['cpus'][k])):<{width}}  "
                f"{f'{top:+d}' if top <= POSITIVE_MAX else 'none':>4}  {'-' if fail is None else fail:>4}  {state:<6}  ")
         mark = f"   <- {marks[k]}" if marks[k] else ""
@@ -1590,7 +1632,7 @@ def status_lines(st, boot_id, now=None):
         mark = f"   <- {mark}" if mark else ""
         top, fail = shown_bounds(c)
         fail = "-" if fail is None else fail
-        mark = ("   UNSTABLE AT STOCK" if unstable(c) else "") + mark
+        mark = (("   ABOVE 0 WITH ALL CORES LOADED" if beside_only(c) else "   UNSTABLE AT STOCK") if unstable(c) else "") + mark
         passed = f"{top:+d}" if top <= POSITIVE_MAX else "none"
         out.append(f"core {k} (cpus {st['cpus'][k]}, slot {st['slots'][k]}): pass {passed}  fail {fail:>3}  "
                    f"{'done' if done(c) else '    '}  {hist}{mark}")

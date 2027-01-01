@@ -480,8 +480,8 @@ class RuntimeSeries:
 
     def not_charged(self, st, text, when="while values were being written: it may not take them at all"):
         """A crash that is no core's failure: the test is repeated, at most MAX_NOT_TESTED times in a row; then account_crash
-        halts the series, with a note that ends with `when`. Every other crash raises a value or counts towards a fixed number of
-        tries, so only this one could go on for ever."""
+        halts the series, with a note that ends with `when`. Every other crash raises a value (in the Curve Shaper stage it can
+        count towards a fixed number of tries instead), so only this one could go on for ever."""
         st["ignored"] = st.get("ignored", 0) + 1
         if st["ignored"] > MAX_NOT_TESTED:
             st["note"] = f"the machine crashed {st['ignored']} times in a row {when}"

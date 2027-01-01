@@ -504,7 +504,7 @@ class ServiceLoop(unittest.TestCase):
 
     def test_an_end_test_failure_backs_off_that_core_only(self):
         """A failure in the end test names the core: only it moves up, and it is tested alone again. No freeze
-        rule (every core +1), and the final check is not counted as failed."""
+        rule (every core +1)."""
         h = Harness(FIELD, crash_depth=100)
         h.new_search()
         h.engine.by_tag["final-core4-storm"] = [fail(None)]
@@ -515,7 +515,6 @@ class ServiceLoop(unittest.TestCase):
         want[4] += 1
         want[2] += 1
         self.assertEqual(st["result"], want)
-        self.assertEqual(st.get("final_tries", 0), 0)
         self.assertEqual((h.crashes, st["crashes"]), (1, 1))
         tags = [r["tag"] for r in h.engine.runs]
         self.assertEqual(tags.count("final-core4-storm"), 2)
@@ -571,7 +570,6 @@ class ServiceLoop(unittest.TestCase):
         tags = [r["tag"] for r in h.engine.aside]
         self.assertEqual((tags.count("final-join"), tags.count("final-jump"), tags.count("final-together")),
                          (4 + 2, 1, loads.together_runs(75, 10)))
-        self.assertEqual(st.get("final_tries", 0), 0)
         self.assertEqual(sum(r["tag"] == "final-full-heavy" for r in h.engine.aside), 3)
         h = Harness(FIELD, crash_depth=0, allcore_limits=allcore)
         h.new_search()
@@ -612,7 +610,7 @@ class ServiceLoop(unittest.TestCase):
             st = h.run()
         want = [*FIELD[:4], FIELD[4] + 2, FIELD[5]]
         self.assertEqual((st["phase"], st["result"], st["join_passed"], named["n"]), ("done", want, want, 1))
-        self.assertEqual((st["cores"][4]["join_tries"], st.get("final_tries", 0), self.turns(h)), (2, 0, []))
+        self.assertEqual((sum(x["kind"] == "join" for x in st["cores"][4]["history"]), self.turns(h)), (2, []))
         runs = [r for r in h.engine.aside if r["tag"] == "final-join"]
         self.assertEqual([(r["mix"], r["values"][4] - FIELD[4]) for r in runs],
                          [("fft", 0), (None, 0), ("fft", 1), ("fft", 2), (None, 2)])
@@ -790,7 +788,7 @@ class ServiceLoop(unittest.TestCase):
         h = self.at_the_end()
         h.engine.by_tag["final-together"] = [MachineReset()]
         st = h.run()
-        self.assertEqual((st["phase"], st["result"], st["final_tries"]), ("done", [v + 1 for v in FIELD], 1))
+        self.assertEqual((st["phase"], st["result"]), ("done", [v + 1 for v in FIELD]))
         self.assertIn("no core failed in its turn; long test of all cores: the failure names no core (a freeze); every core "
                       "moves up by 1", h.log(60))
         h = self.at_the_end()
@@ -1166,16 +1164,212 @@ class ServiceLoop(unittest.TestCase):
         self.assertIn("IGNORED end test of core 0", h.log(3))
 
     def test_the_final_check_at_0(self):
-        """With all cores loaded only a machine check of the core's own bank shows a core unstable at stock, no error of the
-        engine. Core 5 is at 0."""
-        for r, unstable in ((eng.kernel_result(fakes.mce_lines(5), None, None), True), (fail(5), False)):
+        """Core 5 is at 0 and fails with all cores loaded: its search goes on above 0. Only a machine check of the core's own
+        bank shows it unstable at stock there, no error of the engine: the other cores are at their results."""
+        for r, stock in ((eng.kernel_result(fakes.mce_lines(5), None, None), True), (fail(11), False)):
             h, st = self.end_at_0([])
             st["cores"][5]["end_passed"] = 0
             st["join_passed"] = st["jump_passed"] = st["together_passed"] = co.final_values(st, 3)
             h.engine.by_tag["final"] = [r]
             h.series().step(st)
-            self.assertEqual(co.unstable(st["cores"][5]), unstable)
+            c5 = st["cores"][5]
+            self.assertEqual((co.unstable(c5), co.beside_only(c5), co.value(c5), co.fail_of(c5)), (True, not stock, 1, 0))
             self.assertEqual([c.get("backoff", 0) for c in st["cores"]], [0] * 6)
+            self.assertEqual("UNSTABLE AT STOCK SETTINGS" in h.log(3), stock)
+            self.assertEqual("final check: the failure was on core 5, at 0; core 5 failed at 0, at or above the BIOS baseline "
+                             "0, beside the other cores at their results. Alone it passed, so this does not show it unstable "
+                             "at stock settings" in h.log(3), not stock)
+            self.assertEqual((st["phase"], co.next_test(st)), ("final", (5, 1, search.CONFIRM)))
+
+    def test_no_number_of_failures_stops_a_test_of_all_cores(self):
+        """Core 4 holds 12 steps less with all cores loaded than alone. The join test moves it up 12 times and the search ends
+        with a result: it stopped after 8 failures of one core in one test."""
+        allcore = [*FIELD[:4], FIELD[4] + 12, FIELD[5]]
+        h = self.at_the_end(allcore_limits=allcore)
+        st = h.run()
+        self.assertEqual((st["phase"], st.get("note"), st["result"]), ("done", None, allcore))
+        c4 = st["cores"][4]
+        self.assertEqual(sum(x["kind"] == "join" and not x["ok"] for x in c4["history"]), 12)
+        self.assertEqual((c4["backoff"], [k for k in [*st, *c4] if "tries" in k]), (12, []))
+
+    def test_a_core_at_0_that_fails_with_all_cores_loaded_goes_above_0(self):
+        """Core 5 passes alone at -3 and needs +2 with all cores loaded. The join test moves it up to 0 and then above it, with
+        a long test and an end test alone at each step. It is not called unstable at stock: alone it passed."""
+        limits, allcore = [*FIELD[:5], -3], [*FIELD[:5], 2]
+        h = Harness(limits, crash_depth=100, allcore_limits=allcore)
+        st = h.new_search()
+        st["cores"] = end_passed(limits)
+        st["phase"] = "final"
+        h.ctx.store.save("co", st)
+        st = h.run()
+        self.assertEqual((st["phase"], st["result"]), ("done", allcore))
+        c5 = st["cores"][5]
+        self.assertEqual((co.value(c5), co.fail_of(c5), co.unstable(c5), co.beside_only(c5)), (2, 1, True, True))
+        self.assertEqual([(x["value"], x["kind"], x.get("beside")) for x in c5["history"] if not x["ok"]],
+                         [(-3, "join", None), (-2, "join", None), (-1, "join", None), (0, "join", True), (1, "join", True)])
+        self.assertEqual([(x["value"], x["kind"]) for x in c5["history"] if x["ok"]],
+                         [(1, "confirm"), (1, "end"), (2, "confirm"), (2, "end")])
+        log = h.log(400)
+        self.assertIn("join test: the failure was on core 5, at 0; core 5 failed at 0, at or above the BIOS baseline 0, beside "
+                      "the other cores at their results.", log)
+        self.assertIn("join test: the failure was on core 5, at +1; its search goes on above it", log)
+        text = "\n".join(co.status_lines(st, h.ctx.system.boot))
+        self.assertIn("ABOVE 0 WITH ALL CORES LOADED", text)
+        self.assertIn("WARNING: core 5: failed at 0, the BIOS baseline, with all cores loaded and the others at their results "
+                      "(alone it passed), needs +2. A positive value raises that core's voltage", text)
+        self.assertNotIn("UNSTABLE", log + text)
+        self.assertNotIn("unstable at stock settings (it failed", text)
+        self.assertEqual(h.values(), [0] * 6)
+
+    def above_0(self, limits):
+        """A search at the end whose cores are at these values: one above 0 has failed alone below it and passed there."""
+        h = Harness(limits, crash_depth=100)
+        st = h.new_search()
+        st["cores"] = end_passed([min(v, 0) for v in limits])
+        for c, top in zip(st["cores"], limits, strict=True):
+            for v in range(top):
+                co.record(c, v, "end", False)
+                c["history"].append({"value": v, "ok": False, "kind": "end", "why": "x"})
+            if top > 0:
+                co.record(c, top, search.CONFIRM, True)
+                c["end_passed"] = top
+        st["phase"] = "final"
+        self.assertEqual(co.final_values(st, 0), limits)
+        return h, st
+
+    def test_a_crash_before_a_core_above_0_had_its_value(self):
+        """Core 5 needs +3 and the machine resets while the values of a test are written, core 5 still at 0, and the boot log
+        names it. It failed where it is known to fail: nothing can move, so that crash charges no core, and the fourth in a row
+        halts the search. Without that it could go on for ever, since no number of failures ends a search. In every kind of
+        test: of all cores, in a turn one by one, and in a test of another core, which the boot log takes it from."""
+        limits = [*FIELD[:5], 3]
+        boot_log = "\n".join(fakes.mce_lines(11, corrected=False, prefix="Dec 11 kernel: "))
+        for kind in ("join", "final", "one", "end", "confirm", "step"):
+            with self.subTest(kind=kind):
+                h, st = self.above_0(limits)
+                more = {"values": limits}
+                if kind == "one":
+                    st["one_by_one"] = {"values": limits, "cores": [0, 1, 2, 3, 4], "failed": [], "test": "join"}
+                    more = {"core": 0, "value": limits[0], "test": "join", "values": co.one_values(st, 0, limits)}
+                elif kind in ("end", "confirm", "step"):
+                    more = {"core": 0, "value": limits[0], "values": co.target_values(st, 0, limits[0])}
+                self.assertEqual(more["values"][5], 3)
+                for n in range(1, 5):
+                    st["testing"] = fakes.crashed_in(st, kind, **more, before=[0] * 6, written=False)
+                    h.ctx.store.save("co", st)
+                    h.ctx.system.next_boot_log = boot_log
+                    st = h.reboot()
+                    self.assertEqual((st["ignored"], co.final_values(st, 0), co.fail_of(st["cores"][5])), (n, limits, 2))
+                    self.assertEqual([c.get("backoff", 0) for c in st["cores"]], [0] * 6)
+                    self.assertEqual("note" in st, n == 4)
+                self.assertIn("core 5 was still at 0, below its value +3, where it is known to fail: no core is charged; the "
+                              "test is repeated", h.log(6))
+                self.assertIn("the machine crashed 4 times in a row while values were being written", st["note"])
+                # the same crash with the values in effect is the core's failure at +3: its search goes on above it
+                st.pop("note")
+                st.update(ignored=0, testing=fakes.crashed_in(st, kind, **more))
+                h.ctx.store.save("co", st)
+                h.ctx.system.next_boot_log = boot_log
+                st = h.reboot()
+                c5 = st["cores"][5]
+                self.assertEqual((st.get("ignored", 0), co.value(c5), co.fail_of(c5), co.done(c5)), (0, 4, 3, False))
+                self.assertEqual((c5["history"][-1]["value"], "beside" in c5["history"][-1]), (3, False))
+                self.assertFalse(co.beside_only(c5))
+                if kind in ("join", "final", "one"):        # a turn one by one names the test whose load it ran
+                    name = "final check" if kind == "final" else "join test"
+                    self.assertIn(f"{name}: a machine check of core 5's own bank at +3; its search goes on above it", h.log(6))
+                    self.assertEqual(c5["history"][-1]["kind"], "final" if kind == "final" else "join")
+
+    def test_a_crash_of_a_core_above_0_inside_its_own_write(self):
+        """Core 5 failed at 0 and has its long test at +1. The machine resets while the values are written, and the boot log
+        names core 5: it was still at 0, where it is known to fail, so +1 is not charged. Ten such resets ended a search with
+        "failed even at +10". With +1 in effect before the write, the same crash is its failure at +1."""
+        boot_log = "\n".join(fakes.mce_lines(11, corrected=False, prefix="Dec 11 kernel: "))
+        for before, charged in (([0] * 6, False), ([0] * 5 + [1], True)):
+            h, st = self.above_0([*FIELD[:5], 0])
+            c5 = st["cores"][5]
+            co.record(c5, 0, "end", False)
+            c5["history"].append({"value": 0, "ok": False, "kind": "end", "why": "x"})
+            self.assertEqual(co.next_test(st), (5, 1, search.CONFIRM))
+            st["testing"] = fakes.crashed_in(st, "confirm", core=5, value=1, values=co.target_values(st, 5, 1), before=before,
+                                             written=False)
+            h.ctx.store.save("co", st)
+            h.ctx.system.next_boot_log = boot_log
+            st = h.reboot()
+            c5 = st["cores"][5]
+            self.assertEqual((co.value(c5), co.fail_of(c5), st.get("ignored", 0)), (2, 1, 0) if charged else (1, 0, 1))
+            self.assertEqual("CRASH while the values of the test of core 5 at +1 were being written" in h.log(4)
+                             and "core 5 was still at 0, below its value +1, where it is known to fail" in h.log(4), not charged)
+
+    def test_a_crash_that_names_no_core_while_values_above_0_are_written(self):
+        """No core is below 0, and the machine resets while the values of a test of all cores are written. They were not in
+        effect, and a core above 0 may still have been at 0, where it is known to fail: no core is charged. With the values in
+        effect the same crash is a freeze, and the search of every core goes on above its value."""
+        limits = [0, 0, 0, 0, 0, 3]
+        for kind in ("join", "final"):
+            with self.subTest(kind=kind):
+                h, st = self.above_0(limits)
+                st["testing"] = fakes.crashed_in(st, kind, values=limits, before=[0] * 6, written=False)
+                h.ctx.store.save("co", st)
+                st = h.reboot()
+                self.assertEqual((co.final_values(st, 0), st["ignored"]), (limits, 1))
+                self.assertIn("no core is below 0, and the values were not in effect yet: no core is charged; the test is "
+                              "repeated", h.log(3))
+                st["testing"] = fakes.crashed_in(st, kind, values=limits)
+                h.ctx.store.save("co", st)
+                st = h.reboot()
+                self.assertEqual(([co.value(c) for c in st["cores"]], st.get("ignored", 0)), ([1, 1, 1, 1, 1, 4], 0))
+
+    def test_a_kernel_line_moves_no_value_above_0_with_all_cores_loaded(self):
+        """A fault of another process, a machine check of a shared bank and an EDAC line are no core's evidence. Below 0 such a
+        line moves a core up as every failure does. It moves no value above 0: the test is repeated, as an end test at 0 is.
+        A machine check of the core's own bank counts there."""
+        fault = ["traps: x[1] general protection fault ip:0 sp:0 error:0 likely on CPU 11"]
+        shared = fakes.mce_lines(5, "Unified Memory Controller", corrected=False)
+        edac = ["EDAC MC0: 1 UE on mc#0csrow#1channel#0 (csrow:1 channel:0 page:0x8d2f1 offset:0x0 grain:64)"]
+        for tag in ("final-join", "final", "final-core0-join"):
+            for limits, lines, who in (([*FIELD[:5], 0], fault, "core 5 is at 0"), ([0] * 6, shared, "no core is below 0"),
+                                       ([0] * 6, edac, "no core is below 0"), ([0, 0, 0, 0, 0, 2], shared, "no core is below 0")):
+                if tag == "final-core0-join" and lines is not fault:
+                    continue                            # a turn one by one has a core below 0, the one whose turn it is
+                with self.subTest(tag=tag, limits=limits, line=lines[0][:20]):
+                    h, st = self.above_0(limits)
+                    if tag == "final":
+                        st["join_passed"] = st["jump_passed"] = st["together_passed"] = limits
+                    if tag == "final-core0-join":
+                        st["one_by_one"] = {"values": limits, "cores": [0, 1, 2, 3, 4], "failed": [], "test": "join"}
+                    h.engine.by_tag[tag] = [eng.kernel_result(lines, None, None)]
+                    h.series().step(st)
+                    self.assertEqual((st["ignored"], co.final_values(st, 0), [co.unstable(c) for c in st["cores"]][:5]),
+                                     (1, limits, [False] * 5))
+                    self.assertEqual([len(c["history"]) for c in st["cores"]][:5], [0] * 5)
+                    self.assertIn(f"{who}, and a kernel line that is no machine check of a core's own bank moves no value "
+                                  f"above 0: kernel: ", h.log(3))
+                    self.assertIn("the test is repeated", h.log(3))
+        # below 0 the fault of another process is a failure of the core it names, as before
+        h, st = self.above_0([*FIELD[:5], -2])
+        h.engine.by_tag["final-join"] = [eng.kernel_result(fault, None, None)]
+        h.series().step(st)
+        self.assertEqual((st.get("ignored", 0), co.final_values(st, 0)), (0, [*FIELD[:5], -1]))
+        h, st = self.above_0([*FIELD[:5], 0])                  # and a line that names none is a freeze while a core is below 0
+        h.engine.by_tag["final-join"] = [eng.kernel_result(shared, None, None)]
+        h.series().step(st)
+        self.assertEqual((st.get("ignored", 0), st["one_by_one"]["cores"]), (0, [0, 1, 2, 3, 4]))
+        # and a machine check of the core's own bank counts at 0, in each of the three: unstable at stock
+        for tag in ("final-join", "final", "final-core0-join"):
+            with self.subTest(tag=tag, own=True):
+                h, st = self.above_0([*FIELD[:5], 0])
+                if tag == "final":
+                    st["join_passed"] = st["jump_passed"] = st["together_passed"] = co.final_values(st, 0)
+                if tag == "final-core0-join":
+                    st["one_by_one"] = {"values": co.final_values(st, 0), "cores": [0, 1, 2, 3, 4], "failed": [], "test": "join"}
+                h.engine.by_tag[tag] = [eng.kernel_result(fakes.mce_lines(11), None, None)]
+                h.series().step(st)
+                c5 = st["cores"][5]
+                self.assertEqual((st.get("ignored", 0), co.value(c5), co.fail_of(c5), co.beside_only(c5)), (0, 1, 0, False))
+                self.assertNotIn("beside", c5["history"][-1])
+                self.assertIn(f"{'final check' if tag == 'final' else 'join test'}: a machine check of core 5's own bank at 0; "
+                              f"core 5 failed at 0, at or above the BIOS baseline 0: it is UNSTABLE AT STOCK SETTINGS", h.log(3))
 
     def test_the_fourth_such_failure_in_a_row_halts(self):
         line = eng.kernel_result(["traps: x[1] general protection fault ip:0 sp:0 error:0 likely on CPU 7"], None, None)
@@ -1340,13 +1534,31 @@ class ServiceLoop(unittest.TestCase):
         self.assertEqual(h.engine.runs[-1]["values"], st["result"])
 
     def test_aborted_final_check_sets_co_back_to_0(self):
-        h = Harness(FIELD, crash_depth=100)
+        """The final check fails again and again and names no core. Every core moves up, to 0 and then above it with a long
+        test and an end test alone at each step, and only the failure at +10 ends the search: no number of failures does."""
+        h = Harness([-1] * 6, crash_depth=100)
         h.new_search()
-        h.engine.by_tag["final"] = [fail(None)] * co.FINAL_MAX_TRIES
+        h.engine.by_tag["final"] = [fail(None)] * 12
         st = h.run()
-        self.assertEqual(st["phase"], "aborted")
+        self.assertEqual((st["phase"], st["note"]), ("aborted", "core 0 failed even at CO +10 with all cores loaded, beyond "
+                                                                "what a positive value works around"))
+        self.assertEqual([r["values"] for r in h.engine.runs if r["tag"] == "final"], [[v] * 6 for v in range(-1, 11)])
+        self.assertEqual(max(max(r["values"]) for r in h.engine.runs), 10)      # never more than +10 written
         self.assertEqual(h.values(), [0] * 6)                # the limits do not stay applied either
-        self.assertIn("back at the BIOS values", "\n".join(co.status_lines(st, h.ctx.system.boot)))
+        text = "\n".join(co.status_lines(st, h.ctx.system.boot))
+        self.assertIn("back at the BIOS values", text)
+        self.assertIn("final check: the failure names no core (a freeze), and no core is below 0 any more; the search of every "
+                      "core goes on above its value, up to +10.", h.log(2000))
+        self.assertNotIn("UNSTABLE", text)
+
+    def test_no_number_of_freezes_stops_the_final_check(self):
+        """It fails 10 times and names no core: every core moves up by 1 each time, and the search ends with a result. It
+        stopped at the eighth such failure."""
+        h = self.at_the_end()
+        h.engine.by_tag["final"] = [fail(None)] * 10
+        st = h.run()
+        self.assertEqual((st["phase"], st.get("note"), st["result"]), ("done", None, [v + 10 for v in FIELD]))
+        self.assertEqual([r["values"][0] - FIELD[0] for r in h.engine.runs if r["tag"] == "final"], list(range(11)))
 
     def test_final_check_backoff_named_core(self):
         h = Harness(FIELD, crash_depth=100)
@@ -1357,7 +1569,6 @@ class ServiceLoop(unittest.TestCase):
         want = list(FIELD)
         want[4] += 1
         self.assertEqual(st["result"], want)
-        self.assertEqual(st["final_tries"], 1)
 
     def test_final_check_freeze_backs_off_every_core(self):
         h = Harness(FIELD, crash_depth=100)
@@ -2308,7 +2519,7 @@ class LoadOrder(unittest.TestCase):
         """One core of a Ryzen 9 9950X failed the default test at eight values and more, far above the limit of its loads, and
         the search stopped at the eighth. Now a core moves up as often as its end test fails, in that part or in a load."""
         h = self.search()
-        n = co.CORE_MAX_TRIES + 3
+        n = 11
         h.engine.by_tag["final-core4-alone"] = [fail(None)] * n
         st = h.run()
         self.assertEqual((st["phase"], st.get("note")), ("done", None))

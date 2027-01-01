@@ -728,11 +728,11 @@ def record_diagnosis(st, b, passed, core=None):
 
 def check_base(base):
     """The stage needs every value of the CO result at 0 or below: a band's range ends at CO 0, and a core that failed there
-    is unstable at stock settings, not ready for fine tuning."""
+    is not ready for fine tuning."""
     pos = [f"core {k} {v:+d}" for k, v in enumerate(base) if v > 0]
     if pos:
         raise TuneError(f"the Curve Shaper stage does not run: the CO search found {', '.join(pos)}, a core that fails "
-                        f"at CO 0, the BIOS baseline (unstable at stock settings). The cause is more likely the BIOS or "
+                        f"at CO 0, the BIOS baseline. The cause is more likely the BIOS or "
                         f"RAM settings (PBO limits, a memory overclock, VSOC) or the hardware than the Curve Optimizer. "
                         f"Fix that first, then start a new CO search")
 

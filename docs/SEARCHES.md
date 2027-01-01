@@ -46,10 +46,11 @@ Crashes are how a limit is found. A search runs as a systemd service that exists
   kernel is set to panic on lockups and to reboot 10 s after a panic.
 - Every test is written to disk, with its values, before the values are applied. After the reset the service starts by itself,
   waits until the machine has been up for 20 s, counts the crash as a failure of the test that ran, and goes on.
-- The number of crashes has no limit, and needs none: each one raises a value or counts towards a fixed number of tries, so a
-  search comes to its end. One kind of crash is charged to no value: the reset came while values were being written, and the
-  value under test was not in effect yet (a test at 0 or above, or a core alone at its result). That test is repeated, and after
-  4 such crashes in a row the search halts.
+- The number of crashes has no limit, and needs none: each one raises a value, so a search comes to its end (in the Curve Shaper
+  stage a crash can count towards a fixed number of tries instead). One kind of crash is charged to no value: the reset came while
+  values were being written, and the value under test was not in effect yet (a test at 0 or above, or a core alone at its result),
+  or a core above 0 was still below its value, where it is known to fail. That test is repeated, and after 4 such crashes in a
+  row the search halts.
 
 **A search pauses when the settings changed.** It records the board, the BIOS version, the memory speed and the CPU's maximum
 clock, and compares them at every start: a BIOS can lose its settings in a crash, and what fails with a slower memory or another
@@ -81,10 +82,9 @@ them near their own limits. These are its tests. A [search plan](#search-plans) 
    storm starts about a second later, as work on one core does that follows heavy work on all of them. A core that passed stays 3
    steps above its value from then on. If a long test fails, the value goes up by 1 and is tested again.
 3. **The end test**: each core alone at its result, with the others at theirs. It begins with eight such storms on a hot CPU. A
-   failure moves that core up by 1, as often as it fails: no number of failures stops the search here. Its last part is the
-   default test on the core, work that no test before it ran on one core. A core's limit for that work can lie many steps above
-   the one its loads found. Once that part has failed a core, it runs first in the end tests of that core, and for as long as a
-   load.
+   failure moves that core up by 1. Its last part is the default test on the core, work that no test before it ran on one core.
+   A core's limit for that work can lie many steps above the one its loads found. Once that part has failed a core, it runs
+   first in the end tests of that core, and for as long as a load.
 4. **The join test**: all cores at their results, one core busy without a pause while all the others switch on and off together,
    and another busy core every few seconds (10 minutes per core of the CPU, half of them with FFT code, then every kind of work).
    Such work froze the author's PC, with a Curve Shaper table, at values that had passed every other test here
@@ -103,6 +103,10 @@ them near their own limits. These are its tests. A [search plan](#search-plans) 
 7. **The final check**: all cores together. First every kind of work in turn, 10 to 30 seconds each and each from idle, three times
    over (15 minutes), then the default test for 1 hour. A failure moves the core it names up by 1, or every core when it names none
    (a freeze in which no core stopped before the others).
+
+**No number of failures stops a search.** In the tests 3 to 7 a core moves up as often as it fails, and the test runs again. A
+core that fails at 0 goes on above it, at the most to +10. Only a failure at +10 ends the search (see "A core that fails at 0"
+below).
 
 **A hot storm counts by its temperature, not by the clock.** The CPU temperature in its first 30 seconds must be within 2 °C of
 the hottest storm of the test. While the cooler is still warming up, more storms follow (at most 8 more), so a water loop takes
@@ -138,9 +142,19 @@ command that gives others stops with a message that names them, and changes noth
 enter in the BIOS. They are the limits themselves. For daily use take 3 steps of margin (−25 → −22): temperature, ageing
 and other loads move a limit a little.
 
-**A core that fails at 0** is unstable at stock settings. The cause is more likely the BIOS or memory settings or the hardware
-than the Curve Optimizer. The search then tries +1 to +10 for that core, as a workaround, and says so. Nothing else makes a
-value positive. `curve` does not run on such a result.
+**A core that fails at 0** gets a positive value. The search tries +1 to +10 for it, with a long test and an end test alone at
+each step, and says so. Such a value raises the voltage of that core: it is a workaround, not a tuning result. A failure at +10
+ends the search.
+
+- A core that fails alone at 0, beside cores at 0, is unstable at stock settings. So is one that a machine check of its own bank
+  names at 0. The cause is more likely the BIOS or memory settings or the hardware than the Curve Optimizer.
+- A core that fails at 0 only in a test of all cores, without such a machine check, is not shown to be that. There the other
+  cores are at their results, and they ask for less of the shared voltage than cores at 0. `status` says which of the two it was.
+- A failure that names no core moves every core up, and none above 0 while any core is still below 0.
+- A kernel message that is no machine check of one core's own bank moves no value above 0: a fault of another program, a machine
+  check of a shared bank, a memory error line. That test is repeated, and four such results in a row halt the search.
+
+`--margin` never makes a value positive. `curve` does not run on a result with a positive value.
 
 ## Search plans
 
@@ -187,7 +201,7 @@ failed more often with one core loaded.
 |---|---|---|
 | `short` | Finds the limit of each core. Always the first line | `minutes` for each load, `loads` |
 | `long` | Confirms the limit. Right after `short`, or left out | `minutes` for each load, `loads`, `hot-storms`: how many storms on a hot CPU come first |
-| `end` | Each core alone at its result, the others at theirs. Always there: only this test can show that a core needs a positive value | `minutes`: five sixths of them for each load, one sixth for the default test on the core (five sixths once it has failed that core). `loads`, `hot-storms` |
+| `end` | Each core alone at its result, the others at theirs. Always there: at 0 and above it tests a core beside the others at 0, as at stock settings | `minutes`: five sixths of them for each load, one sixth for the default test on the core (five sixths once it has failed that core). `loads`, `hot-storms` |
 | `join` | All cores: one busy, the others switch on and off together | `minutes-per-core` of the CPU, `mixes` |
 | `jump` | All cores: a small storm that jumps from core to core | `minutes-per-core`, `mixes` |
 | `transition` | All cores: changes between idle, light code and heavy work. Only a comment in the built-in plans: not measured yet | `minutes-per-core`, `mixes` |
@@ -201,8 +215,8 @@ failed more often with one core loaded.
   which share the time equally. `all` is every kind of work. After a wrong name the error lists the right ones.
 - `others-lift`: the cores share one voltage. With few steps the core at fault can fail in the turns of the others too, and then all
   of them move up. With many steps the higher voltage can hide it in its own turn.
-- Without `long` the first test of all cores moves the cores many times, so the search stops after 25 failures of one core in one
-  test of all cores, not after 8. A core at 0 or above still gets a long test at each step.
+- Without `long` the first test of all cores moves the cores many times. A core at 0 or above still gets a long test at each
+  step.
 - **A search keeps its plan**, also when the file changes. `co start --plan` with another one changes a search under way: the limits
   found stay, and a test at the end that passed runs again only if its line is different. The loads of `short` and `long` cannot
   change, since the limits hold for them: that takes a new search (`--fresh`).

@@ -184,7 +184,7 @@ class Search(unittest.TestCase):
         st = h.run()
         self.assertEqual((st["phase"], st["result"]), ("done", ALLCORE))
         self.assertEqual({x["kind"] for c in st["cores"] for x in c["history"]}, {"step", "jump", "end"})
-        self.assertEqual(st["cores"][5]["jump_tries"], 8)                             # more than with a long test allowed
+        self.assertEqual(sum(x["kind"] == "jump" for x in st["cores"][5]["history"]), 8)
         self.assertEqual(self.log(h).count("LONG TEST OF ALL CORES at"), 1)
         text = "\n".join(co.status_lines(st, h.ctx.system.boot))
         self.assertIn("X(jump)", text)
@@ -233,12 +233,11 @@ class Search(unittest.TestCase):
         self.assertEqual(co.target_values(st, 0, -26)[1], FIELD[1] + 3)
 
     def test_a_plan_without_a_test_of_all_cores(self):
-        """Then the final check finds one core after the other, and its failures count for each core: more than 8 in all do not
-        stop the search."""
+        """Then the final check finds one core after the other, 2 steps for each: no number of failures stops the search."""
         h = self.harness(OK, allcore_limits=[v + 2 for v in FIELD])
         st = h.run()
         self.assertEqual((st["phase"], st["result"]), ("done", [v + 2 for v in FIELD]))
-        self.assertEqual([c["final_tries"] for c in st["cores"]], [2] * 6)
+        self.assertEqual([sum(x["kind"] == "final" for x in c["history"]) for c in st["cores"]], [2] * 6)
 
     def test_next_at_end(self):
         st = co.new_state(fakes.co_params(plan.read(JUMP_FIRST, "mine")), fakes.CORES_9600X, fakes.SLOTS_9600X, "test", "now")
