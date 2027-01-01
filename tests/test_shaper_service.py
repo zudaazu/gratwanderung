@@ -14,7 +14,7 @@ import unittest
 
 import fakes
 from fakes import MachineReset
-from gratwanderung_tune import cli, co, curve, freqwin, loads, search, shaper, shaper_policy, watch
+from gratwanderung_tune import cli, co, curve, freqwin, loads, runtime, search, shaper, shaper_policy, watch
 from gratwanderung_tune import engine as eng
 from gratwanderung_tune.context import Stopped
 from gratwanderung_tune.state import TuneError
@@ -192,6 +192,25 @@ class Stage(unittest.TestCase):
         log = m.log()
         self.assertIn("CRASH while all cores were loaded at CO [-17 -21 -10 -17 -27 -30] for core 0 at +0 in band High", log)
         self.assertEqual({tuple(r["values"]) for r in m.engine.aside if r["tag"] == "heat"}, {(0,) * 6})    # all after it
+
+    def test_the_stage_has_a_running_time_of_its_own(self):
+        """It counts from the first service start of the stage to its end, as for every series (runtime.timer_start)."""
+        m = self.m
+        m.begin_stage()
+        st = m.shaper()
+        self.assertEqual((st["run_s"], st["run_from"]), (0.0, None))
+        self.assertIn("   started ", curve.status_lines(st, m.ctx.system.boot, m.ctx.system.time())[0])
+        self.assertIn("   ran 0:00:00   crashes: 0", curve.status_lines(st, m.ctx.system.boot, m.ctx.system.time())[0])
+        t0 = m.ctx.system.time()
+        m.engine.outcomes = [lambda: setattr(m.ctx.system, "clock", m.ctx.system.clock + 100)]
+        m.service()
+        st = m.shaper()
+        ran = m.ctx.system.time() - t0
+        self.assertGreaterEqual(ran, 100)
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"], "run_partial" in st), ("enter", ran, None, False))
+        now = m.ctx.system.time() + 999
+        self.assertIn(f"   ran {runtime.hms(ran)}   crashes: 0", curve.status_lines(st, m.ctx.system.boot, now)[0])
+        self.assertIn(f"   ran {runtime.hms(ran)}   crashes 0", panel_lines(st, m.ctx.system.boot, now)[0])
 
     def test_search_to_enter(self):
         m = self.m
@@ -1339,6 +1358,22 @@ class Curve(unittest.TestCase):
         self.assertEqual(m.shaper()["crashes"], 1)
         self.assertEqual(m.shaper()["phase"], "enter")
         self.assertEqual(m.ctx.store.load("co")["result"], [v + 1 for v in co_result()])   # the freeze: every core +1
+
+    def test_the_search_and_the_stage_each_have_their_running_time(self):
+        """The search's stops in the save that ends it, before the hand-over. The stage counts from its own first test, in the
+        same service: together they ran from the start command to the end."""
+        m = Machine()
+        t0 = m.ctx.system.time()
+        self.start(m)
+        m.engine.by_tag["final"] = [lambda: setattr(m.ctx.system, "clock", m.ctx.system.clock + 700)]
+        m.engine.by_tag["high-core0-storm"] = [lambda: setattr(m.ctx.system, "clock", m.ctx.system.clock + 50)]
+        m.service()
+        search, stage = m.ctx.store.load("co"), m.shaper()
+        self.assertEqual((search["phase"], search["run_from"], stage["phase"], stage["run_from"]), ("done", None, "enter", None))
+        self.assertGreaterEqual(search["run_s"], 700)
+        self.assertGreaterEqual(stage["run_s"], 50)
+        self.assertLess(stage["run_s"], 700)                                # not the search's time
+        self.assertAlmostEqual(search["run_s"] + stage["run_s"], m.ctx.system.time() - t0)
 
     def test_crash_between_the_search_and_the_stage(self):
         """The CO search was saved as done, but the machine went down before the stage was written: the next service

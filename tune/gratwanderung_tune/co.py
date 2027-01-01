@@ -60,6 +60,8 @@ from .runtime import (
     named_core,
     resume_runtime,
     storm_temp,
+    timer_new,
+    timer_text,
     warn_no_watchdog,
 )
 from .smu import CO_MAX, GRANITE_RIDGE, fmt, probe, signed
@@ -70,8 +72,8 @@ KIND = "co"
 STAGE = "shaper"                # the series that can follow this one (shaper_policy.KIND; it imports this module)
 
 FINAL_MAX_TRIES = 8
-# Failures of one core in one kind of test at the end before the search stops. Without the long test the first of them raises
-# it from the value of the short tests, by 9 to 13 steps on many CPUs (docs/METHOD.md).
+# Failures of one core in one test of all cores before the search stops (an end test has no such number: end_failed()). Without
+# the long test the first of them raises it from the value of the short tests, by 9 to 13 steps on many CPUs (docs/METHOD.md).
 CORE_MAX_TRIES, CORE_MAX_TRIES_NO_LONG = 8, 25
 # How far the other cores are above their last pass while one core is under test (lifted()). Their freeze would count against
 # the core under test; more room would hide its failures. More of it for a core that passed short tests only: these pass up to
@@ -89,7 +91,9 @@ STOCK = ("The cause is more likely the BIOS or RAM settings (PBO limits, a memor
          "result.")
 
 # A test of one core runs each load of the search for its whole length (test_parts()). The end test, and a long test at or
-# above 0, run every load for five sixths of their length and then, for a sixth, the default test on the core alone.
+# above 0, run every load for five sixths of their length and, for a sixth, the default test on the core alone: after the
+# loads, or before everything else when it failed this core last (alone_failed_last()). Once it has failed a core, it runs
+# for as long as a load there (alone_failed()).
 END_LOAD_SHARE, END_ALONE_SHARE = 5 / 6, 1 / 6
 
 # The tests, their order, loads and lengths are in the search's plan (plan.py). What a start command sets beside it:
@@ -401,12 +405,43 @@ def ended_by(load, hot):
     return {"load": load, "hot": True} if hot else {"load": load}
 
 
+def alone_extra(names):
+    """True when the default test on the core alone is only the last part of an end test, and none of these loads of the
+    search. As one of them it has a load's time and place, and the rules for the extra part do not apply."""
+    return ld.ALONE.name not in names
+
+
+def alone_failed(names, history):
+    """True when the default test on the core alone has failed this core, as the extra part of a test with these loads. From
+    then on it runs there for as long as a load. In a sixth of the end test (200 s) it took up to 76 s to fail one core at one
+    value: a step or two higher, where it fails less often, such a core would pass it by luck."""
+    return alone_extra(names) and any(not h["ok"] and h.get("load") == ld.ALONE.name for h in history)
+
+
+def alone_failed_last(names, history):
+    """True when the default test on the core alone ended this core's last failed test, of these loads and that one (as
+    loads.last_to_fail, so not counting a storm on a hot CPU). It then runs first: one Ryzen 9 9950X core passed 52 minutes
+    of storms seven times, at seven values, before that part failed it within 1 to 76 seconds each time."""
+    return alone_extra(names) and ld.last_to_fail([*names, ld.ALONE.name], history) == ld.ALONE.name
+
+
 def test_parts(st, k, seconds, end=False, name=None):
     """A test of core k as [(load, seconds)]: every load of the test `name` (else of the end test or the short test), the one
-    that failed this core last first (not counting its storms on a hot CPU). end: the shares of the end test."""
-    names = ld.first_to_fail(loads_of(st, name or ("end" if end else "short")), st["cores"][k]["history"])
-    parts = [(ld.BY_NAME[n], seconds * (END_LOAD_SHARE if end else 1)) for n in names]
-    return parts + [(ld.ALONE, seconds * END_ALONE_SHARE)] if end else parts
+    that failed this core last first (not counting its storms on a hot CPU). end: the shares of the end test, with the default
+    test on the core alone after the loads, or before them when it failed this core last (alone_failed_last, alone_failed)."""
+    names, history = loads_of(st, name or ("end" if end else "short")), st["cores"][k]["history"]
+    parts = [(ld.BY_NAME[n], seconds * (END_LOAD_SHARE if end else 1)) for n in ld.first_to_fail(names, history)]
+    if not end:
+        return parts
+    alone = (ld.ALONE, seconds * (END_LOAD_SHARE if alone_failed(names, history) else END_ALONE_SHARE))
+    return [alone, *parts] if alone_failed_last(names, history) else [*parts, alone]
+
+
+def alone_first(st, k, parts):
+    """Of the parts of the end test of core k (test_parts): ([the default test on the core alone] when it runs first, the
+    other parts). It then runs before the storms on a hot CPU too (run_hot)."""
+    n = 1 if alone_failed_last(loads_of(st, "end"), st["cores"][k]["history"]) else 0
+    return parts[:n], parts[n:]
 
 
 def whole_minutes(parts):
@@ -464,21 +499,20 @@ def max_tries(st):
 
 
 def end_failed(st, k, v):
-    """Core k failed its end test at v: it moves up by 1 and is tested alone again. At or above 0 its search goes on above v
-    (record()). Returns the text for the log."""
+    """Core k failed its end test at v: it moves up by 1 and is tested alone again, as often as it fails. At or above 0 its
+    search goes on above v (record()), at the most to +POSITIVE_MAX: only a failure there ends the search (halt_beyond()).
+    Returns the text for the log.
+
+    No number of failures stops a search here, as max_tries() does in a test of all cores. A core's limit alone can lie many
+    steps above the one its search found: 8 and more on one core of a Ryzen 9 9950X, in the default test, which no test before
+    the end test runs on one core. Every failure raises the value, so the tests come to an end by themselves."""
     c = st["cores"][k]
-    c["end_tries"] = c.get("end_tries", 0) + 1
     c.pop("end_passed", None)
     if v >= 0:
         new = record(c, v, "end", False)
         return f"end test: core {k} failed alone at {signed(v)}; " + (stock_text(k, v) if new else "its search goes on above it")
     c["backoff"] = c.get("backoff", 0) + 1
-    text = f"end test: core {k} failed alone at {v:+d}; core {k} moves up by 1 and is tested alone again"
-    if c["end_tries"] >= max_tries(st):
-        st["phase"] = "aborted"
-        st["note"] = f"core {k} failed the end test {max_tries(st)} times"
-        text += f". It failed {max_tries(st)} times: stopping. Its limit does not hold."
-    return text
+    return f"end test: core {k} failed alone at {v:+d}; core {k} moves up by 1 and is tested alone again"
 
 
 def long_tests_due(st, values):
@@ -537,9 +571,9 @@ def change_plan(st, new):
     st["testing"] = None            # left by a service that was killed: the new plan may not have that test
 
 
-def end_test_minutes(st):
-    """The whole end test of a core below 0: its hot storms, then its loads."""
-    return hot_minutes(test_of(st, "end")["hot_storms"]) + whole_minutes(test_parts(st, 0, end_minutes(st) * 60, end=True))
+def end_test_minutes(st, k):
+    """The whole end test of core k below 0: its hot storms and its parts (longer for a core that the default test failed)."""
+    return hot_minutes(test_of(st, "end")["hot_storms"]) + whole_minutes(test_parts(st, k, end_minutes(st) * 60, end=True))
 
 
 def long_test_minutes(st):
@@ -555,20 +589,20 @@ def minutes_left(st, elapsed=0):
     margin, short, final = margin_of(st), test_of(st, "short"), test_of(st, "final")
     step = short["minutes"] * len(short["loads"])
     total = 0
-    for c in st["cores"]:
+    for k, c in enumerate(st["cores"]):
         tests = []
         if not done(c):
             tests += [step] * math.ceil(math.log2(len(search.remaining(c["search"]))))
             tests.append(long_test_minutes(st))
         if not done(c) or c.get("end_passed") is None or final_value(c, margin) < c["end_passed"]:
-            tests.append(end_test_minutes(st))
+            tests.append(end_test_minutes(st, k))
         total += sum(tests)
     one = freeze_of(st)["minutes"]
     total += one * len(one_left(st)) + sum(minutes_of(st, t) for t in long_tests_due(st, final_values(st, margin)))
     total += minutes_of(st, final)
     # the running test counts whole above: what it has done goes, but never more than its length
     t = st.get("testing") or {}
-    length = {"step": step, "confirm": long_test_minutes(st), "end": end_test_minutes(st), "one": one,
+    length = {"step": step, "confirm": long_test_minutes(st), "end": end_test_minutes(st, t.get("core") or 0), "one": one,
               **{x["name"]: minutes_of(st, x) for x in (*all_core_tests(st), final)}}.get(t.get("kind"), 0)
     return max(0, total - min(max(0, elapsed), length))
 
@@ -712,7 +746,7 @@ def reopened_state(old, cores, params, created):
         st.pop(key, None)
     forget_all_cores(st)
     for c in st["cores"]:
-        for key in [x for x in c if x.endswith("_tries") and x != "end_tries"]:
+        for key in [x for x in c if x.endswith("_tries")]:      # `end_tries` too, of a version that counted failed end tests
             c.pop(key)
     st.update(created=created, phase="search", crashes=0, not_tested=0, ignored=0, testing=None, params=params,
               reopened=list(cores), reopened_from=old.get("created"),
@@ -859,8 +893,9 @@ class CoSeries(RuntimeSeries):
                 return
         if t["kind"] == "end":
             c = st["cores"][t["core"]]
+            load = t.get("load") if t.get("written", True) else None       # a reset inside the write: no part had begun
             c["history"].append({"value": t["value"], "ok": False, "kind": "end", "why": "machine crashed (reboot)" + hint,
-                                 **ended_by(t.get("load"), t.get("hot"))})
+                                 **ended_by(load, t.get("hot"))})
             self.log(f"CRASH during the end test of core {t['core']} at {t['value']:+d}{hint}")
             self.log(end_failed(st, t["core"], t["value"]))
         elif t["kind"] in ("step", "confirm"):
@@ -916,15 +951,20 @@ class CoSeries(RuntimeSeries):
                 break
         return r, self.invalid(st, values, watch)
 
-    def run_hot(self, st, test, values, hot, parts, tag):
+    def run_hot(self, st, test, values, hot, parts, tag, first=()):
         """A test that begins on a hot CPU: before each storm of `hot` all cores are loaded (heat), and the storm runs on the
-        core right after it; then the other parts. Returns as run_test, of the part that ended it."""
+        core right after it; then the other parts. first: parts that run before the storms (alone_first). Returns as
+        run_test, of the part that ended it."""
         idle = [idle_value(x) for x in st["cores"]]
         near = heat_values(final_values(st, 0))             # above each core's limit, with what the end tests raised it by
         # A storm on a cooler that is not warm yet is run, and a failure in it counts, but another one follows it (HotStorms).
         # Not when the CPU is no longer heated.
         storms = HotStorms(len(hot), check=st.get("heat_crashes", 0) < HEAT_CRASHES)
         self.clock = None
+        if first:
+            r, bad = self.run_test(st, test, values, first, tag)
+            if bad or not r.passed:
+                return r, bad
         whose = f"core {test['core']} at {test['value']:+d} ({'end' if test['kind'] == 'end' else 'long'} test)"
         while storms.more():
             part = hot_parts(len(storms.temps) + 1)[-1]         # the two storms in turn, also past the planned ones
@@ -1022,17 +1062,19 @@ class CoSeries(RuntimeSeries):
         m = margin_of(st)
         c = st["cores"][k]
         v = final_values(st, m)[k]
-        parts = test_parts(st, k, end_minutes(st) * 60, end=True)
+        first, parts = alone_first(st, k, test_parts(st, k, end_minutes(st) * 60, end=True))
         how = ("its positive limit, no margin" if value(c) > 0 else
                f"limit {value(c):+d} + {m}" + (f" + backoff {c['backoff']}" if c.get("backoff") else ""))
         hot = hot_parts(test_of(st, "end")["hot_storms"]) if v < 0 else []
         self.log(f"END TEST core {k} (cpus {st['cpus'][k]}) alone at {signed(v)} ({how}), the other cores at "
                  f"{'their results' if v < 0 else '0'}, "
+                 + (f"first the default test on this core, which failed it last ({whole_minutes(first):g} min), then "
+                    if first else "")
                  + (f"{len(hot)} storms on a hot CPU ({hot_minutes(len(hot)):g} min), then " if hot else "")
                  + f"{whole_minutes(parts):g} min")
         test = {"kind": "end", "core": k, "value": v, "boot": self.ctx.system.boot_id(), "t": self.ctx.system.time()}
         values = end_values(st, k, v)
-        r, bad = self.run_hot(st, test, values, hot, parts, f"final-core{k}")
+        r, bad = self.run_hot(st, test, values, hot, parts, f"final-core{k}", first)
         if not self.counted(st, r, f"end test of core {k} at {v:+d}",
                             bad or elsewhere(st, k, r) or not_own_at_stock(st, k, v, r)):
             return
@@ -1239,6 +1281,7 @@ def begin(ctx, open_smu, engine, a, launch, watchdog_available, probe_kw, machin
     log = ctx.log(KIND)
     tests = chosen_plan(a, plan.built_in(plan.FAMILIES[machine.platform.family]))
     created = time.strftime("%Y-%m-%d %H:%M:%S")       # before the first line: the log of this search begins here
+    began = ctx.system.time()                          # its running time too: the checks before the service belong to it
     hardware.refuse_notebook(machine)
     smu = open_smu(log)
     hardware.note_unconfirmed(machine, log)
@@ -1255,6 +1298,7 @@ def begin(ctx, open_smu, engine, a, launch, watchdog_available, probe_kw, machin
                          **(probe_kw or {}))
     warn_no_watchdog(log, watchdog_available)
     st = new_state(params, cores, slots, smu.platform.name, created, known)
+    timer_new(st, ctx.system.time() - began)
     if known:
         log(f"known failures given: {fmt(known)}; each core is searched above its known failure")
     store.set_stop(False)
@@ -1272,6 +1316,7 @@ def reopen(ctx, open_smu, engine, a, launch, watchdog_available, probe_kw, st, m
     Curve Shaper stage that rested on it (archive_pair)."""
     store, log = ctx.store, ctx.log(KIND)
     created = time.strftime("%Y-%m-%d %H:%M:%S")       # as in begin()
+    began = ctx.system.time()
     final_only = a.final_only
     if final_only and a.cores is not None:
         raise TuneError("--final-only and --cores do not go together: --final-only searches no core again")
@@ -1311,6 +1356,7 @@ def reopen(ctx, open_smu, engine, a, launch, watchdog_available, probe_kw, st, m
                         f"do not belong to these cores. Start over with `sudo gratwanderung-tune {RESUME} --fresh`")
     warn_no_watchdog(log, watchdog_available)
     new = reopened_state(st, cores, params, created)
+    timer_new(new, ctx.system.time() - began)      # a search of its own: the old one's time stays with the archived state
     if other:
         conditions.accept(new, now)
         forget_end(new)
@@ -1496,10 +1542,10 @@ def history_text(c):
     return " ".join(out)
 
 
-def watch_sections(st, boot_id):
+def watch_sections(st, boot_id, now=None):
     """The search for `status --watch`. Nothing is there twice: why a test failed is in `status` and in the log at the foot."""
     t = st.get("testing")
-    head = [f"{stage(st)}   started {st['created'][:16]}   crashes {st['crashes']}"]
+    head = [f"{stage(st)}   started {st['created'][:16]}{timer_text(st, now)}   crashes {st['crashes']}"]
     if st.get("note"):
         head.append(Row(f"note: {st['note']}", bad=True))
     head += reopened_line(st) + left_line(st, boot_id)
@@ -1528,8 +1574,8 @@ def watch_sections(st, boot_id):
     return [*out, Section("settings", [settings_text(st), *([tested] if tested else [])])]
 
 
-def status_lines(st, boot_id):
-    out = [f"{TITLE}: {stage(st)}   started {st['created']}   crashes: {st['crashes']}"
+def status_lines(st, boot_id, now=None):
+    out = [f"{TITLE}: {stage(st)}   started {st['created']}{timer_text(st, now, 19)}   crashes: {st['crashes']}"
            + (f"   note: {st['note']}" if st.get("note") else ""),
            *reopened_line(st), *left_line(st, boot_id),
            f"settings: {settings_text(st)}",

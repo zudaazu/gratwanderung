@@ -40,6 +40,8 @@ from .runtime import (
     memory_lines,
     named_core,
     resume_runtime,
+    timer_new,
+    timer_text,
     warn_no_watchdog,
 )
 from .smu import ccd_groups, fmt, linux_cores, probe
@@ -915,6 +917,7 @@ def start(ctx, open_smu, engine, windows, a, launch, watchdog_available, probe_k
               "floor": max(FLOOR, smu.co_min), "source": basis.source}
     st = new_state(params, cores, slots, smu.platform.name, created, limits, selected,
                    os.urandom(4).hex(), getattr(smu.cpu, "name", None), basis.others, band, basis.failed)
+    timer_new(st)
     store.set_stop(False)
     path = store.archive(KIND)
     if path:
@@ -954,7 +957,7 @@ def located_text(st, k):
     return text + "".join(f"  {x:+d}{'ok' if ok else 'X'}" for x, _, ok in s["tested"])
 
 
-def status_lines(st, boot_id, result=None):
+def status_lines(st, boot_id, result=None, now=None):
     if st.get("version") != RESULT_SCHEMA:
         return [f"load ranking: {st['phase']}   started {st['created']}, by another version of this tool. Its result, if it "
                 f"finished: {result}"]
@@ -965,7 +968,7 @@ def status_lines(st, boot_id, result=None):
         state = "" if k in left or st["phase"] != "active" else ", done" if covered(st, k) else ", done, not covered"
         return f"{k} at {test_value(st, k):+d}{state}"
     title = "load ranking" + (f" in band {band.text()}" if band else "")
-    out = [f"{title}: {st['phase']}   started {st['created']}   crashes: {st['crashes']}"
+    out = [f"{title}: {st['phase']}   started {st['created']}{timer_text(st, now, 19)}   crashes: {st['crashes']}"
            + (f"   note: {st['note']}" if st.get("note") else ""),
            f"settings: {len(p['loads'])} loads, at most {p['minutes']:g} min per load and core in a round, {p['rounds']} rounds "
            f"of a core from its first failure on; limits from {p['source']}",

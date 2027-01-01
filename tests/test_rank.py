@@ -816,6 +816,21 @@ class Start(unittest.TestCase):
             h.start()
         self.assertEqual((h.ctx.store.load("rank"), h.t.calls, h.launched), (None, [], []))
 
+    def test_a_ranking_has_a_running_time(self):
+        h = Harness()
+        finished_co_search(h.ctx, FIELD)
+        h.start()
+        st = h.ctx.store.load("rank")
+        self.assertEqual((st["run_s"], st["run_from"]), (0.0, None))
+        t0 = h.ctx.system.time()
+        h.engine.outcomes = [lambda: setattr(h.ctx.system, "clock", h.ctx.system.clock + 100)]
+        st = h.run()
+        ran = h.ctx.system.time() - t0
+        self.assertGreaterEqual(ran, 100)
+        self.assertEqual((st["run_s"], st["run_from"]), (ran, None))
+        line = rank.status_lines(st, h.ctx.system.boot, None, h.ctx.system.time() + 999)[0]
+        self.assertIn(f"   ran {runtime.hms(ran)}   crashes: 0", line)
+
     def test_limits_from_a_paused_co_search(self):
         """The field case of 2026-12-13: every boundary located, some long tests still due, the search paused. The search
         stays as it is, and resumes after the experiment."""

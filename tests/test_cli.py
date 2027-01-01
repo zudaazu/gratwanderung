@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 import fakes
-from gratwanderung_tune import bios_series, cli, install, state
+from gratwanderung_tune import bios_series, cli, install, runtime, state
 from gratwanderung_tune.context import Stopped
 
 
@@ -219,6 +219,32 @@ class Commands(fakes.AppTest):
         with self.assertRaisesRegex(cli.TuneError, "Python 3.10 or newer"):
             self.app.python("/home/u/.venv/bin/python")
 
+    def test_an_error_before_the_series_runs_stops_its_running_time(self):
+        """After a freeze the time runs on. If the service then fails before it has the series (the driver is gone), nothing
+        runs: the time stops with the error, and `status` does not count on."""
+        self.new_co_search()
+        with fakes.changed_state(self.ctx, "co") as st:
+            runtime.timer_new(st)
+            runtime.timer_start(st, self.ctx.system.time())             # as the freeze left it
+        self.ctx.system.clock += 60
+        with fakes.kept_signals(), mock.patch.object(self.app, "open_smu", side_effect=RuntimeError("no driver")):
+            with self.assertRaises(RuntimeError):
+                cli.main(["service"], app=self.app)
+        st = self.ctx.store.load("co")
+        self.assertEqual((st["error"], st["run_s"], st["run_from"]), ("RuntimeError: no driver", 60.0, None))
+        self.ctx.system.clock += 500
+        self.assertIn("   started now   ran 0:01:00   crashes: 0", self.app.status_text())
+        # the same when the watchdog and the kernel settings cannot be set up: that comes before the series as well
+        with fakes.changed_state(self.ctx, "co") as st:
+            st.pop("error")
+            runtime.timer_start(st, self.ctx.system.time())
+        self.ctx.system.clock += 30
+        with fakes.kept_signals(), mock.patch.object(self.app, "recovery", side_effect=RuntimeError("no watchdog")):
+            with self.assertRaises(RuntimeError):
+                cli.main(["service"], app=self.app)
+        st = self.ctx.store.load("co")
+        self.assertEqual((st["error"], st["run_s"], st["run_from"]), ("RuntimeError: no watchdog", 90.0, None))
+
     def test_stop(self):
         self.new_co_search()
         self.t.values = {0: -10}
@@ -227,6 +253,21 @@ class Commands(fakes.AppTest):
         self.assertEqual(self.t.values.get(0), 0)               # CO back to 0
         self.assertIsNone(self.ctx.store.load("co")["testing"])
         self.assertIn("remove", self.ctx.systemd.calls)
+
+    def test_stop_ends_the_running_time_that_a_killed_service_left(self):
+        """The service stops its timer when it ends. One that was killed did not: `stop` does it then, so a stopped search
+        never counts on."""
+        self.new_co_search()
+        with fakes.changed_state(self.ctx, "co") as st:
+            runtime.timer_new(st)
+            runtime.timer_start(st, self.ctx.system.time())
+        self.ctx.system.clock += 90
+        self.assertIn("   started now   running 0:01:30   crashes: 0", self.app.status_text())
+        self.assertEqual(self.main("stop")[0], 0)
+        st = self.ctx.store.load("co")
+        self.assertEqual((st["run_s"], st["run_from"]), (90.0, None))
+        self.ctx.system.clock += 500
+        self.assertIn("   started now   ran 0:01:30   crashes: 0", self.app.status_text())
 
     def test_co_probe_is_refused_beside_a_running_series(self):
         """It loads every core for some seconds: beside a test that would be the test's failure. A paused series lets it run."""

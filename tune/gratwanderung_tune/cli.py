@@ -617,15 +617,16 @@ class App:
 
     def series_lines(self, kind, st, boot):
         if kind == "co":
-            return co.status_lines(st, boot)
+            return co.status_lines(st, boot, self.ctx.system.time())
         if kind == "shaper":
-            return curve.status_lines(st, boot)
+            return curve.status_lines(st, boot, self.ctx.system.time())
         if kind == rank.KIND:
             try:
                 found = self.ctx.store.load("co")
             except TuneError:
                 found = None
-            return rank.status_lines(rank.judged_by(st, found), boot, rank.result_path(self.ctx.paths, st))
+            return rank.status_lines(rank.judged_by(st, found), boot, rank.result_path(self.ctx.paths, st),
+                                     self.ctx.system.time())
         return bios_series.status_lines(st, CONFIGS[kind], boot)
 
     def watch_parts(self, log=True):
@@ -653,9 +654,9 @@ class App:
                 top.append(Row(f"the service stopped with an error: {st['error']} (it tries again at the next boot; "
                                f"journalctl -u {install.UNIT_NAME} has the details)", bad=True))
             if kind == "co":
-                own = co.watch_sections(st, boot)
+                own = co.watch_sections(st, boot, self.ctx.system.time())
             elif kind == "shaper":
-                own = curve.watch_sections(st, boot)
+                own = curve.watch_sections(st, boot, self.ctx.system.time())
             else:
                 own = watch.sections_from_lines(self.series_lines(kind, st, boot))
             head, rest = (list(own[0].rows), own[1:]) if own and not own[0].title else ([], own)
@@ -747,8 +748,11 @@ class App:
             st = store.load(kind)
             # Stopped on purpose: not a crash, even if the service was killed. But a test that an earlier boot left is a
             # crash that the service has not counted yet (it waits some seconds after the boot): that record stays.
+            changed = runtime.timer_stop(st, self.ctx.system.time())    # a service that was killed did not stop it
             if (st.get("testing") or {}).get("boot") == self.ctx.system.boot_id():
                 st["testing"] = None
+                changed = True
+            if changed:
                 store.save(kind, st)
         if kind in CONFIGS:
             if st.get("with_co"):
@@ -841,11 +845,11 @@ class App:
         with contextlib.ExitStack() as stack:
             armed = False
             while True:
-                if not armed and series_running(kind, store.load(kind)) and not store.stopping():
-                    stack.enter_context(self.recovery(self.ctx.log(kind)))
-                    armed = True
-                self.clear_error(kind)
                 try:
+                    if not armed and series_running(kind, store.load(kind)) and not store.stopping():
+                        stack.enter_context(self.recovery(self.ctx.log(kind)))
+                        armed = True
+                    self.clear_error(kind)
                     self.series(kind).service()
                 except Exception as e:
                     self.note_error(kind, e)
@@ -857,12 +861,14 @@ class App:
         return 0
 
     def note_error(self, kind, e):
-        """Stored in the state, so `status` shows it. The service tries again at the next boot."""
+        """Stored in the state, so `status` shows it. The service tries again at the next boot. The running time stops, also
+        after an error that came before the series ran (the driver is gone after a freeze): until then nothing counts."""
         try:
             with self.ctx.lock:
                 st = self.ctx.store.load(kind)
                 if st is not None:
                     st["error"] = f"{type(e).__name__}: {e}"[:300]
+                    runtime.timer_stop(st, self.ctx.system.time())
                     self.ctx.store.save(kind, st)
         except (TuneError, OSError):
             pass

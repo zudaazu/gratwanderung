@@ -199,6 +199,60 @@ def memory_lines(st):
     return out
 
 
+# The running time of a series, in its state: `run_s`, the seconds of the spells that ended, and `run_from`, when the spell
+# under way began (None while the series does not run). A spell begins when the service takes the series up and ends when it
+# leaves it: finished, halted, paused, stopped with `stop`, at a shutdown or with an error. A freeze does not end it, so the
+# reset and the boot count: they are time the search takes. A state of a version without this has neither key, and counts
+# from its next start (`run_partial`: since when).
+
+
+def timer_new(st, ran=0.0):
+    """For a new series. ran: the seconds its start command worked before it wrote the state (the checks of a search). It does
+    not run yet: a start that fails before the service leaves no timer running."""
+    st.update(run_s=max(0.0, ran), run_from=None)
+    st.pop("run_partial", None)
+
+
+def timer_start(st, now):
+    if "run_s" not in st:
+        st.update(run_s=0.0, run_partial=now)
+    if st.get("run_from") is None:
+        st["run_from"] = now
+
+
+def timer_stop(st, now):
+    """Ends the spell under way. True when there was one: the state changed."""
+    start = st.get("run_from")
+    if start is None:
+        return False
+    st.update(run_s=st.get("run_s", 0.0) + max(0.0, now - start), run_from=None)
+    return True
+
+
+def run_seconds(st, now):
+    """How long the series has run so far, or None for a state without a timer."""
+    if "run_s" not in st:
+        return None
+    start = st.get("run_from")
+    return st["run_s"] + (0.0 if start is None else max(0.0, now - start))
+
+
+def hms(seconds):
+    m, sec = divmod(int(seconds), 60)
+    return f"{m // 60}:{m % 60:02d}:{sec:02d}"
+
+
+def timer_text(st, now=None, date=16):
+    """For the first line of a status, after the start: "   running 59:14:32", "   ran 59:14:32" once it does not run, or
+    nothing. date: so many characters of the time a partial count began at."""
+    seconds = run_seconds(st, time.time() if now is None else now)
+    if seconds is None:
+        return ""
+    since = st.get("run_partial")
+    return (f"   {'ran' if st.get('run_from') is None else 'running'} {hms(seconds)}"
+            + ("" if since is None else f" (counted since {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(since))[:date]})"))
+
+
 def core_of_cpu(st, cpu):
     """The core (index) a logical CPU belongs to, or None."""
     if cpu is None:
@@ -235,6 +289,9 @@ class RuntimeSeries:
         return self.engine.slow_poll()
 
     def save(self, st):
+        if st["phase"] not in self.RUNNING:
+            # in the save that ends the series: a reset right after it must not leave a finished series counting
+            timer_stop(st, self.ctx.system.time())
         self.ctx.store.save(self.KIND, st)
 
     def restore(self, st):
@@ -287,6 +344,29 @@ class RuntimeSeries:
         if self.ctx.store.stopping():
             self.log("service: STOP file present, not running")
             return
+        timer_start(st, self.ctx.system.time())
+        try:
+            self.serve(st)
+        except Exception:
+            self.end_spell(None)
+            raise
+        self.end_spell(st)
+
+    def end_spell(self, st):
+        """The service leaves the series: its running time stops. Not after a freeze, where nothing runs any more: that
+        spell goes on. So no `finally` in service(): the tests' reset is an exception that only a `finally` would see.
+
+        st: None after an error. Then the timer stops in the state on the disk: the one in memory may be half done (a crash
+        taken out of it and not charged yet), and saving it would lose that crash."""
+        try:
+            with self.ctx.lock:
+                st = self.load() if st is None else st
+                if st is not None and timer_stop(st, self.ctx.system.time()):
+                    self.ctx.store.save(self.KIND, st)
+        except Exception as e:      # noqa: BLE001 - an error that ended the service is the one to report
+            self.log(f"could not save the running time ({e})")
+
+    def serve(self, st):
         why = other_machine(st, self.smu, ccd_groups(self.sysfs))
         if why:
             # Nothing is written: another machine means a power cycle since the last run, so the BIOS values are in effect

@@ -81,7 +81,10 @@ them near their own limits. These are its tests. A [search plan](#search-plans) 
    storm starts about a second later, as work on one core does that follows heavy work on all of them. A core that passed stays 3
    steps above its value from then on. If a long test fails, the value goes up by 1 and is tested again.
 3. **The end test**: each core alone at its result, with the others at theirs. It begins with eight such storms on a hot CPU. A
-   failure moves that core up by 1.
+   failure moves that core up by 1, as often as it fails: no number of failures stops the search here. Its last part is the
+   default test on the core, work that no test before it ran on one core. A core's limit for that work can lie many steps above
+   the one its loads found. Once that part has failed a core, it runs first in the end tests of that core, and for as long as a
+   load.
 4. **The join test**: all cores at their results, one core busy without a pause while all the others switch on and off together,
    and another busy core every few seconds (10 minutes per core of the CPU, half of them with FFT code, then every kind of work).
    Such work froze the author's PC, with a Curve Shaper table, at values that had passed every other test here
@@ -112,7 +115,9 @@ Once the load runs at CO 0, such an error is the storm's and fails the test.
 
 The default loads are `storm` and `storm-full` ([the table](#rank-start-which-loads-does-my-cpu-need)). Expect 28 to 34 hours on 6
 cores (calculated from the failures of one CPU) and about 50 failures. In two searches on that CPU 24 of 40 and 25 of 36 were
-freezes or resets of the PC. `status` shows about how long the tests still take when nothing more fails at the end. The options:
+freezes or resets of the PC. `status` shows how long the search has run, and about how long the tests still take when nothing
+more fails at the end. The running time counts through a reset and the boot after it, and stands still while the search is
+stopped. The options:
 
 | Option | Meaning |
 |---|---|
@@ -182,7 +187,7 @@ failed more often with one core loaded.
 |---|---|---|
 | `short` | Finds the limit of each core. Always the first line | `minutes` for each load, `loads` |
 | `long` | Confirms the limit. Right after `short`, or left out | `minutes` for each load, `loads`, `hot-storms`: how many storms on a hot CPU come first |
-| `end` | Each core alone at its result, the others at theirs. Always there: only this test can show that a core needs a positive value | `minutes`: five sixths of them for each load, one sixth for the default test at the end. `loads`, `hot-storms` |
+| `end` | Each core alone at its result, the others at theirs. Always there: only this test can show that a core needs a positive value | `minutes`: five sixths of them for each load, one sixth for the default test on the core (five sixths once it has failed that core). `loads`, `hot-storms` |
 | `join` | All cores: one busy, the others switch on and off together | `minutes-per-core` of the CPU, `mixes` |
 | `jump` | All cores: a small storm that jumps from core to core | `minutes-per-core`, `mixes` |
 | `transition` | All cores: changes between idle, light code and heavy work. Only a comment in the built-in plans: not measured yet | `minutes-per-core`, `mixes` |
@@ -197,7 +202,7 @@ failed more often with one core loaded.
 - `others-lift`: the cores share one voltage. With few steps the core at fault can fail in the turns of the others too, and then all
   of them move up. With many steps the higher voltage can hide it in its own turn.
 - Without `long` the first test of all cores moves the cores many times, so the search stops after 25 failures of one core in one
-  test, not after 8. A core at 0 or above still gets a long test at each step.
+  test of all cores, not after 8. A core at 0 or above still gets a long test at each step.
 - **A search keeps its plan**, also when the file changes. `co start --plan` with another one changes a search under way: the limits
   found stay, and a test at the end that passed runs again only if its line is different. The loads of `short` and `long` cannot
   change, since the limits hold for them: that takes a new search (`--fresh`).

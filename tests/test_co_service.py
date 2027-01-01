@@ -4,6 +4,7 @@
 
 import argparse
 import errno
+import json
 import os
 import signal
 import tempfile
@@ -2118,6 +2119,70 @@ class Start(StartCase):
         self.assertTrue(next(iter(arch)).endswith("-unreadable.json"))
 
 
+    def test_a_search_that_an_older_version_stopped_at_the_default_test_goes_on(self):
+        """As on a Ryzen 9 9950X: the version before stopped at the eighth failed end test of one core, seven of them in the
+        default test. `--final-only` goes on from there: the cores keep their values, that core's end test begins with the
+        default test, and no number of failures stops the search."""
+        self.finished_search()
+        with fakes.changed_state(self.h.ctx, "co") as st:
+            st.pop("result")
+            st.update(phase="aborted", note="core 2 failed the end test 8 times")
+            c = st["cores"][2]
+            c.pop("end_passed")
+            c.update(backoff=8, end_tries=8)
+            c["history"] += [{"value": FIELD[2] + n, "ok": False, "kind": "end", "why": "x",
+                              "load": "alone" if n else "storm-full"} for n in range(8)]
+            for k in (3, 4, 5):
+                st["cores"][k].pop("end_passed")                       # their end tests had not run yet
+        self.h.engine.by_tag["final-core2-alone"] = [fail(None)] * 2       # it fails twice more
+        self.h.engine.by_tag["final-core2-storm"] = [fail(None)]           # and then once in a load
+        self.start(final_only=True)
+        st = self.h.run()
+        self.assertEqual((st["phase"], st.get("note")), ("done", None))
+        self.assertEqual(st["result"], [*FIELD[:2], FIELD[2] + 11, *FIELD[3:]])
+        ends = [r["tag"] for r in self.h.engine.runs if r["tag"].startswith("final-core")]
+        self.assertEqual(ends[:3], ["final-core2-alone"] * 3)               # first, at -10, -9 and -8
+        self.assertEqual({t.split("-")[1] for t in ends}, {"core2", "core3", "core4", "core5"})     # cores 0 and 1 had passed
+        self.assertNotIn("end_tries", st["cores"][2])                       # the old count is gone
+
+    def test_the_running_time_of_a_start(self):
+        """A new search has run for as long as its start command took: the checks before the service belong to it. It does
+        not count before the service has it, so a start whose service does not come up leaves nothing running. A search over a
+        finished one is a search of its own: what the old one ran stays with the archived state."""
+        h = self.h
+
+        def start(launch, **kw):
+            co.start(h.ctx, lambda log: Smu(h.t, GRANITE_RIDGE, h.ctx.lock, log), h.engine, self.args(**kw), launch,
+                     lambda: False, probe_kw={"sysfs": self.sysfs, "sleep": h.ctx.system.sleep})
+
+        def no_service():
+            raise co.TuneError("systemctl failed")
+
+        t0 = h.ctx.system.time()
+        with self.assertRaisesRegex(co.TuneError, "systemctl failed"):
+            start(no_service)
+        checks = h.ctx.system.time() - t0
+        self.assertGreater(checks, 0)                                      # the probe waited on the fake clock
+        st = h.ctx.store.load("co")
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"]), ("search", checks, None))
+        h.ctx.system.clock += 500                                          # nothing runs: nothing counts
+        self.assertEqual(runtime.run_seconds(h.ctx.store.load("co"), h.ctx.system.time()), checks)
+        t1 = h.ctx.system.time()
+        st = h.run()
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"]), ("done", checks + h.ctx.system.time() - t1, None))
+        with fakes.changed_state(h.ctx, "co") as st:
+            st.update(run_s=5000.0, run_partial=1.0)
+        h.ctx.system.new_boot()
+        h.ctx.system.clock += 3600
+        t2 = h.ctx.system.time()
+        start(lambda: None, cores="3")
+        st = h.ctx.store.load("co")
+        self.assertEqual((st["run_s"], st["run_from"], "run_partial" in st), (h.ctx.system.time() - t2, None, False))
+        self.assertGreater(st["run_s"], 0)
+        old, = (json.loads(b) for b in self.archived().values())
+        self.assertEqual((old["run_s"], old["run_partial"], old["phase"]), (5000.0, 1.0, "done"))
+
+
 class LightLoadFirst(unittest.TestCase):
     """Before the first storm at a new value: 2 s of light code on the core (loads.GENTLE)."""
 
@@ -2211,6 +2276,74 @@ class LoadOrder(unittest.TestCase):
         self.assertEqual(st["result"], [*FIELD[:3], FIELD[3] + 1, *FIELD[4:]])
         self.assertEqual(self.failures(st, 3), [(FIELD[3], "end", "storm-full", True)])
         self.assertEqual(self.whole(h, "final-core3-", 1000), self.NAMES)            # the end test one step up
+
+
+    def test_the_default_test_runs_first_once_it_failed_an_end_test(self):
+        """An error and a reset in the default test on the core alone: from then on it runs before the storms on a hot CPU
+        and the loads of that core's end test, and each such failure costs its own time only."""
+        h = self.search()
+        h.engine.by_tag["final-core2-alone"] = [fail(None), MachineReset()]
+        st = h.run()
+        self.assertEqual((st["phase"], h.crashes), ("done", 1))
+        self.assertEqual(st["result"], [*FIELD[:2], FIELD[2] + 2, *FIELD[3:]])
+        self.assertEqual(self.failures(st, 2), [(FIELD[2], "end", "alone", False), (FIELD[2] + 1, "end", "alone", False)])
+        hot = [x.name for x, _ in loads.hot_parts(END_HOT_CYCLES)]
+        tags = [r["tag"][len("final-core2-"):] for r in h.engine.runs if r["tag"].startswith("final-core2-")]
+        self.assertEqual(tags, [*hot, *self.NAMES, "alone",          # as every first end test
+                                "alone",                             # one step up: nothing else ran before the reset
+                                "alone", *hot, *self.NAMES])         # and at the value that passed
+        self.assertEqual(self.whole(h, "final-core3-", 1000), self.NAMES)            # the other cores as before
+        self.assertEqual([r["tag"] for r in h.engine.runs if r["tag"].startswith("final-core3-")][-1], "final-core3-alone")
+        lines = [x for x in h.log().splitlines() if "END TEST core 2" in x]
+        self.assertEqual(len(lines), 3)
+        self.assertNotIn("first the default test", lines[0])
+        for line in lines[1:]:
+            self.assertIn("first the default test on this core, which failed it last (16.7 min), then 8 storms on a hot CPU "
+                          "(18.7 min), then 33.3 min", line)
+        alone = [r["seconds"] for r in h.engine.runs if r["tag"] == "final-core2-alone"]
+        self.assertEqual([round(s) for s in alone], [200, 1000, 1000])       # a load's time once it has failed the core
+        self.assertEqual({round(r["seconds"]) for r in h.engine.runs if r["tag"] == "final-core3-alone"}, {200})
+
+    def test_no_number_of_failures_stops_an_end_test(self):
+        """One core of a Ryzen 9 9950X failed the default test at eight values and more, far above the limit of its loads, and
+        the search stopped at the eighth. Now a core moves up as often as its end test fails, in that part or in a load."""
+        h = self.search()
+        n = co.CORE_MAX_TRIES + 3
+        h.engine.by_tag["final-core4-alone"] = [fail(None)] * n
+        st = h.run()
+        self.assertEqual((st["phase"], st.get("note")), ("done", None))
+        self.assertEqual(st["result"], [*FIELD[:4], FIELD[4] + n, FIELD[5]])
+        tags = [r["tag"] for r in h.engine.runs]
+        self.assertEqual(tags.count("final-core4-alone"), n + 1)
+        # the loads ran at the first value and at the last, the default test for a load's time from its second run on
+        self.assertEqual(self.whole(h, "final-core4-", 1000), [*self.NAMES, *["alone"] * n, *self.NAMES])
+        self.assertEqual(st["cores"][4]["backoff"], n)
+        h = self.search()
+        h.engine.by_tag["final-core4-storm"] = [fail(None)] * n
+        st = h.run()
+        self.assertEqual((st["phase"], st.get("note")), ("done", None))
+        self.assertEqual(st["result"], [*FIELD[:4], FIELD[4] + n, FIELD[5]])
+
+    def test_a_reset_while_the_values_are_written_is_no_failure_of_the_default_test(self):
+        """The default test runs first, and the machine resets inside the write before it: no part had begun. The history
+        names no load for that failure: it is not one that the default test found."""
+        h = self.search()
+        st = h.ctx.store.load("co")
+        st["cores"] = end_passed(FIELD)
+        st["phase"] = "final"
+        st["cores"][2].pop("end_passed")
+        st["cores"][2]["history"].append({"value": FIELD[2], "ok": False, "kind": "end", "why": "x", "load": "alone"})
+        st["cores"][2]["backoff"] = 1
+        h.ctx.store.save("co", st)
+        h.apply_passed(st)
+        h.t.crash_on_write = lambda slot, v: slot == fakes.SLOTS_9600X[2] and v == FIELD[2] + 1
+        with self.assertRaises(MachineReset):
+            h.series().service()
+        self.assertEqual((h.ctx.store.load("co")["testing"]["load"], h.ctx.store.load("co")["testing"]["written"]),
+                         ("alone", False))
+        st = h.reboot()
+        self.assertEqual(self.failures(st, 2)[-1], (FIELD[2] + 1, "end", None, False))
+        self.assertEqual(st["cores"][2]["backoff"], 2)
 
 
 class HeatRun(unittest.TestCase):
@@ -2564,6 +2697,199 @@ class MemoryErrors(unittest.TestCase):
             st = h.run()
             self.assertNotIn("memory_errors", st)
             self.assertFalse(st["cores"][0]["history"][0]["ok"])
+
+
+class RunningTime(unittest.TestCase):
+    """How long a series has run (runtime.timer_*): while the service has it, through a freeze and the boot after it, and not
+    while it is stopped or after its end."""
+
+    def search(self):
+        """A new search as `co start` leaves it."""
+        h = Harness(FIELD, crash_depth=100)
+        st = h.new_search()
+        runtime.timer_new(st)
+        h.ctx.store.save("co", st)
+        return h
+
+    @staticmethod
+    def takes(h, seconds, then=None):
+        """A forced outcome: the run takes so many seconds, then ends as `then` (None: as the engine judges it)."""
+        def run():
+            h.ctx.system.clock += seconds
+            if isinstance(then, BaseException):
+                raise then
+            return then
+        return run
+
+    def test_the_timer(self):
+        st = {}
+        self.assertIsNone(runtime.run_seconds(st, 50))
+        self.assertEqual(runtime.timer_text(st, 50), "")                  # a state of a version without it: nothing is shown
+        runtime.timer_new(st)
+        self.assertEqual((st, runtime.run_seconds(st, 50)), ({"run_s": 0.0, "run_from": None}, 0.0))
+        self.assertFalse(runtime.timer_stop(st, 60))
+        runtime.timer_start(st, 100)
+        runtime.timer_start(st, 130)                                      # it runs already: the spell goes on
+        self.assertEqual((st["run_from"], runtime.run_seconds(st, 160)), (100, 60.0))
+        self.assertEqual(runtime.run_seconds(st, 90), 0.0)                # a clock that was set back
+        self.assertEqual(runtime.timer_text(st, 160), "   running 0:01:00")
+        self.assertTrue(runtime.timer_stop(st, 170))
+        self.assertEqual((st, runtime.run_seconds(st, 9999)), ({"run_s": 70.0, "run_from": None}, 70.0))
+        self.assertEqual(runtime.timer_text(st, 9999), "   ran 0:01:10")
+        runtime.timer_start(st, 1000)
+        self.assertEqual(runtime.run_seconds(st, 1030), 100.0)
+        self.assertEqual([runtime.hms(s) for s in (0, 59.9, 3599, 3600, 213272.9)],
+                         ["0:00:00", "0:00:59", "0:59:59", "1:00:00", "59:14:32"])
+        st["run_partial"] = 7
+        runtime.timer_new(st, 5)                                          # what the start command did before the service
+        self.assertEqual(st, {"run_s": 5, "run_from": None})
+        runtime.timer_new(st, -3)
+        self.assertEqual(st["run_s"], 0.0)
+
+    def test_a_search_counts_until_it_ends(self):
+        h = self.search()
+        t0 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 600)]
+        h.engine.by_tag["final-core1-alone"] = [self.takes(h, 200)]
+        st = h.run()
+        ran = h.ctx.system.time() - t0
+        self.assertGreaterEqual(ran, 800)
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"], "run_partial" in st), ("done", ran, None, False))
+        h.ctx.system.clock += 5000                                        # nothing counts after the end
+        now = h.ctx.system.time()
+        self.assertEqual(runtime.run_seconds(h.ctx.store.load("co"), now), ran)
+        self.assertIn(f"   started now   ran {runtime.hms(ran)}   crashes: 0", co.status_lines(st, h.ctx.system.boot, now)[0])
+        head = watch.as_row(dict(co.watch_sections(st, h.ctx.system.boot, now))[""][0]).text
+        self.assertIn(f"   started now   ran {runtime.hms(ran)}   crashes 0", head)
+
+    def test_it_runs_while_a_test_runs(self):
+        h = self.search()
+        t0 = h.ctx.system.time()
+        seen = []
+
+        def look():
+            h.ctx.system.clock += 75
+            now = h.ctx.system.time()
+            seen.append((co.status_lines(h.ctx.store.load("co"), h.ctx.system.boot, now)[0], now - t0))
+
+        h.engine.by_tag["core0-storm"] = [look]
+        h.run()
+        line, ran = seen[0]
+        self.assertGreaterEqual(ran, 75)
+        self.assertIn(f"   started now   running {runtime.hms(ran)}   crashes: 0", line)
+
+    def test_a_stop_stops_it_and_the_next_start_goes_on(self):
+        h = self.search()
+        t0 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 300)]
+        h.engine.by_tag["core1-storm"] = [self.takes(h, 100, Stopped("stop requested"))]
+        st = h.run()
+        first = h.ctx.system.time() - t0
+        self.assertGreaterEqual(first, 400)
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"]), ("search", first, None))
+        self.assertEqual(h.ctx.store.load("co")["run_from"], None)        # saved so
+        h.ctx.system.clock += 7200                                        # stopped for two hours
+        self.assertEqual(runtime.run_seconds(h.ctx.store.load("co"), h.ctx.system.time()), first)
+        t1 = h.ctx.system.time()
+        h.engine.by_tag["core1-storm"] = [self.takes(h, 50), lambda: h.ctx.store.set_stop(True)]
+        st = h.run()                                                       # paused by the STOP file between two tests
+        second = h.ctx.system.time() - t1
+        self.assertGreaterEqual(second, 50)
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"]), ("search", first + second, None))
+        self.assertEqual(h.ctx.store.load("co")["run_s"], first + second)
+        h.ctx.system.clock += 600
+        h.ctx.store.set_stop(False)
+        t2 = h.ctx.system.time()
+        st = h.run()
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"]), ("done", first + second + h.ctx.system.time() - t2, None))
+
+    def test_a_freeze_does_not_stop_it(self):
+        """The reset and the boot after a freeze are time the search takes. The state on the disk says that it runs: it was
+        saved before the first write."""
+        h = self.search()
+        t0 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 120, MachineReset())]
+        with self.assertRaises(MachineReset):
+            h.series().service()
+        self.assertEqual((h.ctx.store.load("co")["run_s"], h.ctx.store.load("co")["run_from"]), (0.0, t0))
+        h.t.reset()
+        h.ctx.system.new_boot()
+        h.ctx.system.clock += 90
+        st = h.run()
+        self.assertEqual((st["phase"], st["crashes"]), ("done", 1))
+        self.assertEqual((st["run_s"], st["run_from"]), (h.ctx.system.time() - t0, None))
+        self.assertGreaterEqual(st["run_s"], 210)
+
+    def test_a_halt_and_an_error_stop_it(self):
+        h = self.search()
+        t0 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 40, ValueError("broken"))]
+        with self.assertRaises(ValueError):
+            h.series().service()
+        st = h.ctx.store.load("co")
+        self.assertEqual((st["run_s"], st["run_from"]), (h.ctx.system.time() - t0, None))
+        h = self.search()
+        t0 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 40, runtime.Halt())]
+        st = h.run()
+        self.assertIn("halted: ", h.log(2))
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"]), ("search", h.ctx.system.time() - t0, None))
+        self.assertEqual(h.ctx.store.load("co")["run_from"], None)
+
+    def test_an_error_while_a_crash_is_counted_keeps_the_crash(self):
+        """After an error the time stops in the state on the disk. The one in memory had the crash taken out and not charged
+        yet: saved, the value that froze the machine would be tested again as if nothing had happened."""
+        h = self.search()
+        t0 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 120, MachineReset())]
+        with self.assertRaises(MachineReset):
+            h.series().service()
+        h.t.reset()
+        h.ctx.system.new_boot()
+        h.ctx.system.clock += 90
+        before = h.ctx.store.load("co")
+        self.assertEqual((before["testing"]["core"], before["run_from"]), (0, t0))
+        with mock.patch.object(co.CoSeries, "charge_crash", side_effect=KeyError("a record of another version")), \
+                self.assertRaises(KeyError):
+            h.series().service()
+        st = h.ctx.store.load("co")
+        self.assertEqual((st["testing"], st["crashes"], st["cores"][0]["history"]), (before["testing"], 0, []))
+        self.assertEqual((st["run_s"], st["run_from"]), (h.ctx.system.time() - t0, None))
+        st = h.run()
+        self.assertEqual((st["phase"], st["crashes"]), ("done", 1))
+        self.assertFalse(st["cores"][0]["history"][0]["ok"])
+
+    def test_the_save_that_ends_a_search_stops_its_time(self):
+        """A reset right after it, while the unit is removed, must not leave a finished search counting: the next service
+        start finds nothing to run and would never stop it."""
+        h = self.search()
+        t0 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 300)]
+        with mock.patch.object(type(h.ctx), "finish_service", side_effect=MachineReset()), self.assertRaises(MachineReset):
+            h.series().service()
+        st = h.ctx.store.load("co")
+        self.assertEqual((st["phase"], st["run_s"], st["run_from"]), ("done", h.ctx.system.time() - t0, None))
+        h.ctx.system.new_boot()
+        h.ctx.system.clock += 4000
+        h.series().service()                                               # no search to run
+        self.assertEqual(runtime.run_seconds(h.ctx.store.load("co"), h.ctx.system.time()), st["run_s"])
+
+    def test_a_search_of_a_version_without_the_timer_counts_from_its_next_start(self):
+        h = Harness(FIELD, crash_depth=100)
+        st = h.new_search()
+        self.assertNotIn("   ran", co.status_lines(st, h.ctx.system.boot, h.ctx.system.time())[0])
+        self.assertNotIn("running", co.status_lines(st, h.ctx.system.boot, h.ctx.system.time())[0])
+        h.ctx.system.clock += 1000
+        t1 = h.ctx.system.time()
+        h.engine.by_tag["core0-storm"] = [self.takes(h, 60, Stopped("stop requested"))]
+        st = h.run()
+        ran = h.ctx.system.time() - t1
+        self.assertEqual((st["run_partial"], st["run_s"], st["run_from"]), (t1, ran, None))
+        since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t1))
+        self.assertEqual(runtime.timer_text(st, h.ctx.system.time()), f"   ran {runtime.hms(ran)} (counted since {since[:16]})")
+        self.assertEqual(runtime.timer_text(st, h.ctx.system.time(), 19), f"   ran {runtime.hms(ran)} (counted since {since})")
+        st = h.run()
+        self.assertEqual((st["phase"], st["run_partial"]), ("done", t1))
 
 
 if __name__ == "__main__":

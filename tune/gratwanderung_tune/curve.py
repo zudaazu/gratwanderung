@@ -17,6 +17,7 @@ from .runtime import (
     heating,
     memory_lines,
     resume_runtime,
+    timer_text,
     warn_no_watchdog,
 )
 from .shaper import HEAT
@@ -451,7 +452,7 @@ def raised_from(st):
 
 
 def watch_sections(st, boot_id, now=None):
-    head = [f"{st['phase']}   started {st['created'][:16]}   crashes {st['crashes']}"]
+    head = [f"{st['phase']}   started {st['created'][:16]}{timer_text(st, now)}   crashes {st['crashes']}"]
     if st.get("note"):
         head.append(Row(f"note: {st['note']}", bad=True))
     if not st.get("result") or st["result"]["co"] != st["base"]:        # else the result below has these values
@@ -544,7 +545,7 @@ def result_lines(st):
 def status_lines(st, boot_id, now=None):
     p = st["params"]
     lo, hi = band_range(st)
-    out = [f"Curve Shaper stage: {st['phase']}   started {st['created']}   crashes: {st['crashes']}"
+    out = [f"Curve Shaper stage: {st['phase']}   started {st['created']}{timer_text(st, now, 19)}   crashes: {st['crashes']}"
            + (f"   note: {st['note']}" if st.get("note") else ""),
            f"settings: offsets {lo:+d} to {hi:+d} (shaper range +-{p['range']}), verification {p['verify_hours']:g} h",
            f"tests in a band, with the loads {', '.join(p['loads'])}: per core {core_test_minutes(st, search.PROBE):g} min short "

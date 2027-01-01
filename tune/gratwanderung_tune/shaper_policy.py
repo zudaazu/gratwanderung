@@ -46,7 +46,7 @@ import time
 from . import co, conditions, search
 from . import loads as ld
 from .freqwin import BOOST, SLOPE, Band, boost_band, slope_band
-from .runtime import HEAT_S, all_cpus
+from .runtime import HEAT_S, all_cpus, timer_new
 from .smu import fmt
 from .state import TuneError
 
@@ -798,6 +798,7 @@ def begin_from(ctx, co_st, stage2=None, now=None):
                    co.lowest_band(ctx.paths.logdir, co_st, [b["hi_khz"] for b in stage2["bands"]]))
     if now is not None:
         conditions.accept(st, now)
+    timer_new(st)
     path = ctx.store.archive(KIND)
     if path:
         ctx.log(KIND)(f"the earlier Curve Shaper stage is kept as {path}")

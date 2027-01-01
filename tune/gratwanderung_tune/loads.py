@@ -205,10 +205,16 @@ def failed_last(history):
     return next((h.get("load") for h in reversed(history) if not h["ok"] and not h.get("hot")), None)
 
 
-def first_to_fail(names, history):
-    """These loads for the next test of a core, the one that failed it last first: what a load fails, it mostly fails within
-    seconds, and then the test is over. history: the core's tests. A failure in a storm on a hot CPU (`hot`) does not count,
-    also when it has the name of one of these loads: on a hot CPU it is another test, and the cool one may pass."""
-    last = next((h.get("load") for h in reversed(history) if not h["ok"] and not h.get("hot") and h.get("load") in names),
+def last_to_fail(names, history):
+    """Of these loads the one that failed a core last, or None. history: the core's tests. A failure in a storm on a hot CPU
+    (`hot`) does not count, also when it has the name of one of these loads: on a hot CPU it is another test, and the cool one
+    may pass."""
+    return next((h.get("load") for h in reversed(history) if not h["ok"] and not h.get("hot") and h.get("load") in names),
                 None)
+
+
+def first_to_fail(names, history):
+    """These loads for the next test of a core, the one that failed it last first (last_to_fail): what a load fails, it mostly
+    fails within seconds, and then the test is over."""
+    last = last_to_fail(names, history)
     return [last] + [n for n in names if n != last] if last else list(names)

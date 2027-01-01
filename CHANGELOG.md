@@ -11,7 +11,9 @@ The first public release.
   storm that jumps between the cores, a long test with one load, many times from idle, then every kind of work. After a freeze
   the log names the core that stopped first, if the others went on for a moment. If not, the cores are tested one by one. Long
   tests and the end test begin with storms on a heated CPU, which count only when they ran hot. One flipped bit in a memory word
-  is charged to no core.
+  is charged to no core. An end test moves a core up as often as it fails, at the most to +10: no number of failures stops the
+  search there. Once the default test at the end of an end test has failed a core, it runs first in that core's end tests, and
+  for as long as a load.
 - Search plans: the tests of a CO search are in a text file, one line each, in the order they run. `gratwanderung-tune plan` shows
   the built-in one for your CPU and checks your own, and `co start --plan FILE` uses it.
 - `curve start` (Ryzen 9000, experimental): the Curve Shaper on top of the CO result, one value per frequency band, each tested
@@ -35,6 +37,7 @@ The first public release.
 - A search pauses when the board, the BIOS version, the memory speed or the maximum clock changed since it started. On another CPU,
   also of the same model, it has to start from the beginning. The answer to an SMU command counts by the SMU's own response register:
   `ryzen_smu` 0.1.7 reports a rejected command as done.
+- `status` and `status --watch` show how long a search has run: through a reset and the boot after it, not while it is stopped.
 - `status --watch`, `results` (every search so far), `stop`, `doctor` (what is missing, with the install command for your
   distribution), `report` (one file for a hardware report, without your user and host name), `recovery test`, `uninstall`.
 - `report --new-cpu`: on a CPU nobody has reported yet, one command reads what it takes to confirm or add it: the core fuses, and the

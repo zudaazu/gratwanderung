@@ -376,10 +376,84 @@ class Records(unittest.TestCase):
         self.assertEqual([c.get("backoff", 0) for c in st["cores"]], [0, 0, 0, 0, 1, 0])
         self.assertNotIn("end_passed", st["cores"][4])
         self.assertEqual(st["phase"], "final")
-        for _ in range(co.CORE_MAX_TRIES - 1):
-            co.end_failed(st, 4, -34)
-        self.assertEqual(st["phase"], "aborted")
-        self.assertIn("end test 8 times", st["note"])
+
+    def test_an_end_test_moves_a_core_up_as_often_as_it_fails(self):
+        """No number of failures stops the search in an end test, as 8 do in a test of all cores: a core's limit alone can lie
+        many steps above the one its search found. The backoff ends at 0, where the end test decides on a positive value. Also
+        for a core of a version that counted them and stopped at 8 (`end_tries`)."""
+        st = new()
+        st["cores"] = [self.finished(v) for v in FIELD]
+        st["phase"] = "final"
+        c = st["cores"][4]
+        c["end_tries"] = co.CORE_MAX_TRIES
+        for n in range(1, -FIELD[4] + 5):
+            v = co.final_values(st, 0)[4]
+            self.assertEqual(v, min(0, FIELD[4] + n - 1))
+            if v == 0:
+                break
+            text = co.end_failed(st, 4, v)
+            self.assertEqual(text, f"end test: core 4 failed alone at {v:+d}; core 4 moves up by 1 and is tested alone again")
+            self.assertEqual((st["phase"], st.get("note"), c["backoff"]), ("final", None, n))
+        self.assertEqual((n, co.final_values(st, 0)), (-FIELD[4] + 1, [*FIELD[:4], 0, FIELD[5]]))
+        self.assertFalse(co.unstable(c))
+        self.assertIn("UNSTABLE AT STOCK SETTINGS", co.end_failed(st, 4, 0))          # from there on: +1 to +10
+        self.assertTrue(co.unstable(c))
+        self.assertEqual(st["phase"], "final")
+
+    def test_the_default_test_goes_first_once_it_has_failed_the_core(self):
+        """What fails a core mostly fails it within seconds, so the default test on the core alone runs first when it ended the
+        last failed test of this core: one core passed 52 minutes of storms seven times before that part failed it. A storm on
+        a hot CPU that failed later does not change the order, a load that failed later does. And once it has failed a core,
+        it runs there for as long as a load, first or last: in a sixth of the time it passes by luck a step or two too low."""
+        st = new(p=fakes.co_plan(["storm", "switch"]))
+        h = st["cores"][1]["history"]
+        h += [{"value": -9, "ok": False, "kind": "step", "why": "x", "load": "switch"},
+              {"value": -8, "ok": True, "kind": "end", "why": None, "load": "alone"}]                 # it passed: nothing
+        self.assertEqual(self.parts(co.test_parts(st, 1, 60, end=True)), [("switch", 50), ("storm", 50), ("alone", 10)])
+        self.assertEqual(co.end_test_minutes(st, 1), co.end_test_minutes(st, 0))
+        h.append({"value": -8, "ok": False, "kind": "end", "why": "x", "load": "alone"})
+        self.assertEqual(self.parts(co.test_parts(st, 1, 60, end=True)), [("alone", 50), ("switch", 50), ("storm", 50)])
+        self.assertEqual(self.parts(co.test_parts(st, 0, 60, end=True)), [("storm", 50), ("switch", 50), ("alone", 10)])
+        self.assertEqual(self.parts(co.test_parts(st, 1, 60)), [("switch", 60), ("storm", 60)])     # no such part in a short test
+        first, rest = co.alone_first(st, 1, co.test_parts(st, 1, 60, end=True))
+        self.assertEqual((self.parts(first), self.parts(rest)), ([("alone", 50)], [("switch", 50), ("storm", 50)]))
+        minutes = co.end_minutes(st)
+        self.assertAlmostEqual(co.end_test_minutes(st, 1) - co.end_test_minutes(st, 0), minutes * 4 / 6, places=1)
+        h += [{"value": -7, "ok": True, "kind": "end", "why": None},                                  # a pass says nothing
+              {"value": -7, "ok": False, "kind": "end", "why": "x", "load": "storm", "hot": True}]
+        self.assertEqual(self.parts(co.test_parts(st, 1, 60, end=True)), [("alone", 50), ("switch", 50), ("storm", 50)])
+        h.append({"value": -6, "ok": False, "kind": "end", "why": "x", "load": "storm"})
+        parts = co.test_parts(st, 1, 60, end=True)
+        self.assertEqual(self.parts(parts), [("storm", 50), ("switch", 50), ("alone", 50)])         # last again, and still long
+        self.assertEqual((co.alone_first(st, 1, parts)[0], self.parts(co.alone_first(st, 1, parts)[1])), ([], self.parts(parts)))
+
+    def test_the_time_left_counts_the_longer_end_test_of_such_a_core(self):
+        st = new()
+        st["cores"] = [self.finished(v) for v in FIELD]
+        st["phase"] = "final"
+        before = co.minutes_left(st)
+        st["cores"][3]["history"].append({"value": -30, "ok": False, "kind": "end", "why": "x", "load": "alone"})
+        self.assertAlmostEqual(co.minutes_left(st) - before, co.end_minutes(st) * 4 / 6, places=1)
+        st["testing"] = {"kind": "end", "core": 3, "value": -29, "boot": "b", "t": 0}
+        whole = co.end_test_minutes(st, 3)
+        self.assertGreater(whole, co.end_test_minutes(st, 0))
+        self.assertAlmostEqual(co.minutes_left(st, elapsed=10_000), co.minutes_left(st) - whole, places=1)     # all of it done
+
+    def test_the_default_test_as_a_load_of_the_search_is_a_load(self):
+        """A plan can name it (`--loads alone,storm`, as `rank` may advise). Then it is searched with like every load: it does
+        not run before the storms on a hot CPU, not even as the first load of a core that nothing failed, and the part at the
+        end keeps its sixth."""
+        st = new(p=fakes.co_plan(["alone", "storm"]))
+        st["cores"] = [self.finished(v) for v in FIELD]
+        st["phase"] = "final"
+        parts = co.test_parts(st, 1, 60, end=True)
+        self.assertEqual(self.parts(parts), [("alone", 50), ("storm", 50), ("alone", 10)])
+        self.assertEqual((co.alone_first(st, 1, parts)[0], self.parts(co.alone_first(st, 1, parts)[1])), ([], self.parts(parts)))
+        st["cores"][1]["history"] += [{"value": -20, "ok": False, "kind": "end", "why": "x", "load": "storm"},
+                                      {"value": -19, "ok": False, "kind": "end", "why": "x", "load": "alone"}]
+        parts = co.test_parts(st, 1, 60, end=True)
+        self.assertEqual(self.parts(parts), [("alone", 50), ("storm", 50), ("alone", 10)])
+        self.assertEqual(co.alone_first(st, 1, parts)[0], [])
 
     def test_positive_only_after_a_failure_at_0(self):
         """A failure at or above 0 extends the range to +10; the margin, a backoff and a freeze never go positive."""
